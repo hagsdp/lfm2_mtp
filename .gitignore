@@ -1,0 +1,7 @@
+.venv/
+models/
+third_party/Medusa/
+__pycache__/
+*.tar.gz
+*.zip
+.hf_cache/
