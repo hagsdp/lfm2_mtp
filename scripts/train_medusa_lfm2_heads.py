@@ -59,7 +59,7 @@ except ImportError:
 # ============================================================================
 # Dataset configuration
 DATASET_NAME = "HuggingFaceH4/ultrachat_200k"
-DATASET_TRAIN_SIZE = 18000
+DATASET_TRAIN_SIZE = 25000 # was 18000
 DATASET_VAL_SIZE = 256
 EVAL_PROMPT_SIZE = 32
 EVAL_PROMPT_SEED = 42
@@ -531,6 +531,7 @@ def main():
 
     # Load datasets
     print(">>> Loading Datasets", flush=True)
+    train_hf, val_hf = load_chat_datasets(DATASET_NAME, DATASET_TRAIN_SIZE, DATASET_VAL_SIZE)
     train_ds = ChatSupervisedDataset(train_hf, tok, training_args.model_max_length)
     eval_ds = ChatSupervisedDataset(val_hf, tok, training_args.model_max_length)
 
@@ -560,8 +561,8 @@ def main():
             every_steps=EVAL_EVERY_STEPS,
             max_new_tokens=128,
             medusa_choices=MEDUSA_CHOICES_LITE,  # Can be customized per run
-            posterior_threshold=0.02,
-            posterior_alpha=0.05,
+            posterior_threshold=0.09, # was 0.02
+            posterior_alpha=0.3, # was 0.05
             output_file=EVAL_OUTPUT_FILE,
             verbose=True,
         )
