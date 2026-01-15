@@ -1,10 +1,25 @@
+"""
+Medusa head training script for LFM2 model.
+
+This script fine-tunes Medusa heads (speculative decoding heads) on top of a frozen
+LFM2 base model using a chat-based supervised learning approach.
+
+Key stages:
+  1. Load configuration and arguments
+  2. Load and prepare datasets
+  3. Load model and freeze base parameters
+  4. Set up trainer with custom callbacks
+  5. Train and evaluate
+"""
+from __future__ import annotations
+
 import os
 import json
-import math
 import time
 import copy
+import random
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Mapping, Union
 
 import torch
 import torch.nn as nn
@@ -16,25 +31,100 @@ from transformers import AutoConfig, AutoTokenizer, Trainer, TrainerCallback
 from transformers.trainer_pt_utils import LabelSmoother
 from safetensors.torch import save_file
 from transformers.utils.logging import disable_progress_bar
+from datasets import load_dataset
+import mlflow
 
 # Disable tqdm to keep logs clean on Slurm
 disable_progress_bar()
 
-# --- IMPORTS FROM YOUR PACKAGE ---
-# Ensure this matches your file structure
+# --- Local imports ---
+# Ensure medusa package is importable
 try:
     from medusa.model.medusa_model_new import MedusaLfm2Model
 except ImportError:
-    # Fallback if running from a different directory depth
+    # Add third_party/Medusa to path if direct import fails
     import sys
-    sys.path.append(os.path.abspath("."))
-    from medusa.model.medusa_model_new import MedusaLfm2Model
+    medusa_path = os.path.join(os.path.dirname(__file__), "..", "third_party", "Medusa")
+    if os.path.isdir(medusa_path):
+        sys.path.insert(0, medusa_path)
+        from medusa.model.medusa_model_new import MedusaLfm2Model
+    else:
+        raise ImportError(
+            "Could not import MedusaLfm2Model. Ensure third_party/Medusa is in the repo "
+            "or installed with: pip install -e third_party/Medusa"
+        )
+
+# ============================================================================
+# CONFIGURATION CONSTANTS
+# ============================================================================
+# Dataset configuration
+DATASET_NAME = "HuggingFaceH4/ultrachat_200k"
+DATASET_TRAIN_SIZE = 18000
+DATASET_VAL_SIZE = 256
+EVAL_PROMPT_SIZE = 32
+EVAL_PROMPT_SEED = 42
+
+# Medusa configuration
+MEDUSA_CHOICES_LITE = [[0], [1], [2], [0, 0], [0, 1]]
+MEDUSA_CHOICES_STANDARD = [[0], [0, 0], [1], [0, 1], [2], [0, 0, 0], [1, 0], [0, 2]]
+
+# Eval callback settings
+EVAL_EVERY_STEPS = 20
+EVAL_OUTPUT_FILE = "medusa_eval_log.jsonl"
+
+# Trainer settings
+LOGGING_STEPS = 20
+TRAINER_DISABLE_TQDM = True
 
 IGNORE_TOKEN_ID = LabelSmoother.ignore_index
 
-def load_json(path: str) -> List[Any]:
-    with open(path, "r") as f:
-        return json.load(f)
+
+# ============================================================================
+# UTILITY FUNCTIONS
+# ============================================================================
+def row_to_prompt(messages: List[Dict[str, str]], tokenizer) -> str:
+    """Convert chat messages to prompt string with generation marker."""
+    last_user = max(i for i, m in enumerate(messages) if m.get("role") == "user")
+    ctx = messages[: last_user + 1]
+    return tokenizer.apply_chat_template(ctx, tokenize=False, add_generation_prompt=True)
+
+
+def build_eval_prompts(dataset, tokenizer, n: int = 256, seed: int = 42) -> List[str]:
+    """Extract evaluation prompts from dataset."""
+    rng = random.Random(seed)
+    idxs = list(range(len(dataset)))
+    rng.shuffle(idxs)
+
+    prompts = []
+    for i in idxs:
+        msgs = dataset[i].get("messages", None)
+        if not isinstance(msgs, list):
+            continue
+        if not any(m.get("role") == "user" for m in msgs):
+            continue
+        try:
+            prompts.append(row_to_prompt(msgs, tokenizer))
+        except Exception:
+            continue
+        if len(prompts) >= n:
+            break
+
+    if len(prompts) == 0:
+        raise RuntimeError("Failed to build any eval prompts from the dataset.")
+    return prompts
+
+
+def load_chat_datasets(dataset_name: str, train_size: int, val_size: int):
+    """Load and subsample chat datasets."""
+    print(f">>> Loading dataset: {dataset_name}", flush=True)
+    train_hf = load_dataset(dataset_name, split="train_sft", trust_remote_code=True)
+    val_hf = load_dataset(dataset_name, split="test_sft", trust_remote_code=True)
+    
+    train_hf = train_hf.select(range(min(train_size, len(train_hf))))
+    val_hf = val_hf.select(range(min(val_size, len(val_hf))))
+    
+    print(f">>> Train size: {len(train_hf)}, Val size: {len(val_hf)}", flush=True)
+    return train_hf, val_hf
 
 # -------------------------
 # Args
@@ -81,18 +171,106 @@ def normalize_conversation(example: Any) -> List[Dict[str, str]]:
             return msgs
     raise ValueError("Unrecognized conversation format in dataset item.")
 
+
+
+# expects these to exist in your file, as in your current setup:
+# IGNORE_TOKEN_ID = -100
+# def normalize_conversation(x): ...
+
+
 class ChatSupervisedDataset(Dataset):
-    def __init__(self, raw: List[Any], tokenizer, max_len: int):
+    """
+    Works with:
+      - a Python list of samples (your current JSON-loaded list)
+      - a HuggingFace `datasets.Dataset` split (e.g., ultrachat_200k train_sft/test_sft)
+
+    Each sample can be:
+      - {"messages": [{"role": "...", "content": "..."}, ...], ...}
+      - ShareGPT-ish variants using keys: conversations/conversation, or msg keys: from/value/text
+      - already-a-list-of-messages
+    """
+
+    def __init__(self, raw: Any, tokenizer, max_len: int):
         self.raw = raw
         self.tokenizer = tokenizer
-        self.max_len = max_len
+        self.max_len = int(max_len)
+
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.raw)
 
-    def _encode_chat(self, msgs, padding: bool):
+    # ---------- helpers to accept HF datasets / schema variants ----------
+
+    def _extract_messages(self, sample: Any) -> List[Dict[str, str]]:
+        """
+        Returns a normalized list of {"role": str, "content": str}.
+        """
+        msgs: Any = None
+
+        # If user already has a normalize_conversation, prefer it (keeps behavior consistent)
+        try:
+            # normalize_conversation should handle dict/list; if it fails, we fallback below
+            msgs = normalize_conversation(sample)
+        except Exception:
+            msgs = None
+
+        if msgs is None:
+            if isinstance(sample, Mapping):
+                if isinstance(sample.get("messages"), list):
+                    msgs = sample["messages"]
+                elif isinstance(sample.get("conversations"), list):
+                    msgs = sample["conversations"]
+                elif isinstance(sample.get("conversation"), list):
+                    msgs = sample["conversation"]
+                elif "prompt" in sample and ("response" in sample or "answer" in sample):
+                    # fallback for prompt/response style samples
+                    resp = sample.get("response", sample.get("answer", ""))
+                    msgs = [
+                        {"role": "user", "content": str(sample["prompt"])},
+                        {"role": "assistant", "content": str(resp)},
+                    ]
+                else:
+                    raise KeyError(
+                        "Sample dict does not contain messages/conversations/conversation "
+                        "or prompt+response keys."
+                    )
+            elif isinstance(sample, list):
+                msgs = sample
+            else:
+                raise TypeError(f"Unsupported sample type: {type(sample)}")
+
+        # Normalize per-message schema
+        norm: List[Dict[str, str]] = []
+        for m in msgs:
+            if not isinstance(m, Mapping):
+                continue
+            role = m.get("role", m.get("from", m.get("speaker", None)))
+            content = m.get("content", m.get("value", m.get("text", "")))
+
+            if role is None:
+                # last-resort: assume alternating user/assistant (not ideal, but avoids crash)
+                role = "user"
+
+            role = str(role).strip()
+            content = "" if content is None else str(content)
+
+            # HF UltraChat uses role in {"system","user","assistant"}
+            # Keep unknown roles but map common variants
+            role_map = {
+                "human": "user",
+                "gpt": "assistant",
+                "bot": "assistant",
+            }
+            role = role_map.get(role.lower(), role.lower())
+
+            norm.append({"role": role, "content": content})
+
+        return norm
+
+    def _encode_chat(self, msgs: List[Dict[str, str]], padding: bool):
+        # Important: keep truncation/max_length consistent with training setup
         return self.tokenizer.apply_chat_template(
             msgs,
             tokenize=True,
@@ -103,35 +281,48 @@ class ChatSupervisedDataset(Dataset):
             return_dict=True,
         )
 
-    def _build_assistant_mask(self, msgs) -> torch.Tensor:
+    def _build_assistant_mask(self, msgs: List[Dict[str, str]]) -> torch.Tensor:
+        """
+        Build a token mask over the (truncated) sequence where assistant content tokens are True.
+        Uses the "empty assistant then full assistant" boundary trick you already used.
+        """
         mask = torch.zeros(self.max_len, dtype=torch.bool)
+
         for i, m in enumerate(msgs):
             if m.get("role") != "assistant":
                 continue
+
             prefix = msgs[: i + 1]
             empty_prefix = copy.deepcopy(prefix)
             empty_prefix[-1]["content"] = ""
-            
+
             enc_empty = self._encode_chat(empty_prefix, padding=False)
-            enc_full  = self._encode_chat(prefix, padding=False)
-            
+            enc_full = self._encode_chat(prefix, padding=False)
+
             L0 = int(enc_empty["input_ids"].shape[1])
             L1 = int(enc_full["input_ids"].shape[1])
-            
+
+            # clamp to [0, max_len]
             L0 = max(0, min(L0, self.max_len))
             L1 = max(0, min(L1, self.max_len))
+
             if L1 > L0:
                 mask[L0:L1] = True
+
         return mask
 
-    def __getitem__(self, idx) -> Dict[str, torch.Tensor]:
-        msgs = normalize_conversation(self.raw[idx])
+    def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+        sample = self.raw[idx]
+        msgs = self._extract_messages(sample)
+
         enc = self._encode_chat(msgs, padding=True)
-        input_ids = enc["input_ids"][0]
-        attention_mask = enc["attention_mask"][0]
+        input_ids = enc["input_ids"][0]         # [T]
+        attention_mask = enc["attention_mask"][0]  # [T]
         labels = input_ids.clone()
-        
+
         assistant_mask = self._build_assistant_mask(msgs).to(input_ids.device)
+
+        # Only compute loss on assistant tokens (and never on padding)
         labels[~assistant_mask] = IGNORE_TOKEN_ID
         labels[attention_mask == 0] = IGNORE_TOKEN_ID
 
@@ -141,283 +332,16 @@ class ChatSupervisedDataset(Dataset):
             "labels": labels,
         }
 
+
+# ============================================================================
+# IMPORT EXTERNAL CALLBACK (refactored into separate module)
+# ============================================================================
+from eval_callback import MedusaGenEvalCallback
+
+
 # -------------------------
-# Custom Callback (EVALUATION LOGGING)
+# Custom Trainer (Fixes Log Flooding & Shape Errors)
 # -------------------------
-import os, json, time
-import torch
-from transformers import TrainerCallback
-
-import os
-import json
-import time
-import torch
-from transformers import TrainerCallback
-
-
-class MedusaGenEvalCallback(TrainerCallback):
-    def __init__(
-        self,
-        tokenizer,
-        prompts,
-        every_steps: int | None = 20,     # run every N optimizer steps
-        every_logs: int | None = None,    # OR run every N log events
-        max_new_tokens: int = 128,
-        medusa_choices=None,
-        posterior_threshold: float = 0.09,
-        posterior_alpha: float = 0.3,
-        top_p: float = 0.8,
-        sampling: str = "typical",
-        output_file: str = "medusa_eval_log.jsonl",
-        verbose: bool = True,
-    ):
-        self.tokenizer = tokenizer
-        self.prompts = prompts
-        self.every_steps = every_steps
-        self.every_logs = every_logs
-        self.max_new_tokens = max_new_tokens
-        self.medusa_choices = medusa_choices
-        self.posterior_threshold = posterior_threshold
-        self.posterior_alpha = posterior_alpha
-        self.top_p = top_p
-        self.sampling = sampling
-        self.output_file = output_file
-        self.verbose = verbose
-
-        self._log_count = 0
-
-    def _is_rank0(self, state) -> bool:
-        # works for HF Trainer state
-        return bool(getattr(state, "is_world_process_zero", True))
-
-    def _unwrap(self, model):
-        # DDP / DataParallel / FSDP commonly expose .module
-        return model.module if hasattr(model, "module") else model
-
-    def _sync(self, device):
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-
-    def _force_kv_cache(self, model, enabled: bool = True):
-        """
-        Force cache behavior consistently for both baseline generate() and medusa_generate().
-        Returns a restoration closure.
-        """
-        m = self._unwrap(model)
-
-        old_cfg_uc = getattr(m.config, "use_cache", None)
-        old_gen_uc = None
-        if hasattr(m, "generation_config") and m.generation_config is not None:
-            old_gen_uc = getattr(m.generation_config, "use_cache", None)
-
-        # set
-        if old_cfg_uc is not None:
-            m.config.use_cache = enabled
-        if hasattr(m, "generation_config") and m.generation_config is not None and old_gen_uc is not None:
-            m.generation_config.use_cache = enabled
-
-        def restore():
-            if old_cfg_uc is not None:
-                m.config.use_cache = old_cfg_uc
-            if hasattr(m, "generation_config") and m.generation_config is not None and old_gen_uc is not None:
-                m.generation_config.use_cache = old_gen_uc
-
-        return restore
-
-    @torch.inference_mode()
-    def _run_eval(self, args, state, model):
-        if self.medusa_choices is None:
-            return
-
-        model = self._unwrap(model)
-        device = next(model.parameters()).device
-
-        # Save & force cache ON for fair throughput comparison
-        restore_cache = self._force_kv_cache(model, enabled=True)
-
-        # Save & restore train/eval mode
-        was_training = model.training
-        model.eval()
-
-        if self.verbose:
-            print(f"\n[MedusaCallback] Eval @ global_step={state.global_step}", flush=True)
-
-        # Aggregate tokens/time for robust tps (token-weighted)
-        base_tokens_total = 0
-        base_time_total = 0.0
-
-        medusa_tokens_total = 0
-        medusa_time_total = 0.0
-
-        # --- NEW: token/step-weighted aggregation for acceptance metrics ---
-        accepted_total_sum = 0          # sum over prompts
-        proposed_total_sum = 0          # sum over prompts
-        rejected_steps_sum = 0          # sum over prompts
-        steps_sum = 0                   # sum over prompts
-
-        # Fallback lists if medusa_generate doesn't return totals yet
-        avg_accept_list = []
-        accept_frac_list = []
-        reject_pct_list = []
-
-        try:
-            for p in self.prompts:
-                try:
-                    inputs = self.tokenizer(p, return_tensors="pt")
-                    inputs = {k: v.to(device) for k, v in inputs.items()}
-                    prompt_len = int(inputs["input_ids"].shape[1])
-
-                    # 1) Baseline generate (cache forced ON via config)
-                    self._sync(device)
-                    t0 = time.perf_counter()
-                    out = model.generate(
-                        **inputs,
-                        do_sample=False,
-                        max_new_tokens=self.max_new_tokens,
-                    )
-                    self._sync(device)
-                    dt = max(time.perf_counter() - t0, 1e-9)
-                    gen_tokens = int(out.shape[1] - prompt_len)
-
-                    base_tokens_total += gen_tokens
-                    base_time_total += dt
-
-                    # 2) Medusa generate (cache forced ON via config + medusa uses cache internally)
-                    self._sync(device)
-                    t1 = time.perf_counter()
-                    out2, m = model.medusa_generate(
-                        inputs["input_ids"],
-                        medusa_choices=self.medusa_choices,
-                        max_steps=self.max_new_tokens,
-                        posterior_threshold=self.posterior_threshold,
-                        posterior_alpha=self.posterior_alpha,
-                        top_p=self.top_p,
-                        sampling=self.sampling,
-                        return_metrics=True,
-                    )
-                    self._sync(device)
-                    dt2 = max(time.perf_counter() - t1, 1e-9)
-                    gen_tokens2 = int(out2.shape[1] - prompt_len)
-
-                    medusa_tokens_total += gen_tokens2
-                    medusa_time_total += dt2
-
-                    # --- NEW: weighted acceptance aggregation if totals exist ---
-                    if isinstance(m, dict) and (
-                        "accepted_total" in m and "proposed_total" in m and "rejected_steps" in m and "steps" in m
-                    ):
-                        accepted_total_sum += int(m.get("accepted_total", 0))
-                        proposed_total_sum += int(m.get("proposed_total", 0))
-                        rejected_steps_sum += int(m.get("rejected_steps", 0))
-                        steps_sum += int(m.get("steps", 0))
-                    else:
-                        # Fallback to old per-prompt averaging
-                        avg_accept_list.append(float(m.get("avg_accept", 0.0)))
-                        accept_frac_list.append(float(m.get("accept_frac", 0.0)))
-                        reject_pct_list.append(float(m.get("reject_pct", 0.0)))
-
-                except Exception as e:
-                    # Don't kill training because eval failed on one prompt
-                    print(f"[MedusaCallback] prompt eval failed: {repr(e)}", flush=True)
-                    continue
-
-            # --- TPS / speedup (already token-weighted) ---
-            base_tps = (base_tokens_total / max(base_time_total, 1e-9)) if base_time_total > 0 else 0.0
-            medusa_tps = (medusa_tokens_total / max(medusa_time_total, 1e-9)) if medusa_time_total > 0 else 0.0
-            speedup = (medusa_tps / max(base_tps, 1e-9)) if base_tps > 0 else 0.0
-
-            # --- Acceptance metrics ---
-            # Prefer token/step-weighted (aggregated totals). If not available, fall back.
-            if steps_sum > 0 and proposed_total_sum > 0:
-                avg_accept = accepted_total_sum / max(steps_sum, 1)
-                accept_frac = accepted_total_sum / max(proposed_total_sum, 1)
-                reject_pct = 100.0 * rejected_steps_sum / max(steps_sum, 1)
-            else:
-                avg_accept = sum(avg_accept_list) / max(len(avg_accept_list), 1)
-                accept_frac = sum(accept_frac_list) / max(len(accept_frac_list), 1)
-                reject_pct = sum(reject_pct_list) / max(len(reject_pct_list), 1)
-
-            eval_metrics = {
-                "step": int(state.global_step),
-                "speedup": float(speedup),
-                "base_tps": float(base_tps),
-                "medusa_tps": float(medusa_tps),
-                "avg_accept": float(avg_accept),
-                "accept_frac": float(accept_frac),
-                "reject_pct": float(reject_pct),
-
-                # Optional: log totals when available (helps debugging + later analysis)
-                "accepted_total": int(accepted_total_sum) if steps_sum > 0 else None,
-                "proposed_total": int(proposed_total_sum) if steps_sum > 0 else None,
-                "rejected_steps": int(rejected_steps_sum) if steps_sum > 0 else None,
-                "steps_total": int(steps_sum) if steps_sum > 0 else None,
-
-                "timestamp": float(time.time()),
-            }
-
-            os.makedirs(args.output_dir, exist_ok=True)
-            log_path = os.path.join(args.output_dir, self.output_file)
-            with open(log_path, "a", buffering=1) as f:
-                f.write(json.dumps(eval_metrics) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-
-            if self.verbose:
-                extra = ""
-                if steps_sum > 0:
-                    extra = f"\n  totals: accepted={accepted_total_sum} proposed={proposed_total_sum} steps={steps_sum} rejected_steps={rejected_steps_sum}"
-                print(
-                    f"[MedusaCallback] wrote: {log_path}\n"
-                    f"  speedup={speedup:.3f} | base={base_tps:.2f} tok/s | medusa={medusa_tps:.2f} tok/s\n"
-                    f"  avg_accept={avg_accept:.3f} | accept_frac={accept_frac:.3f} | reject_pct={reject_pct:.2f}"
-                    f"{extra}",
-                    flush=True,
-                )
-
-        finally:
-            # Restore cache config + training mode no matter what
-            restore_cache()
-            if was_training:
-                model.train()
-
-
-    def on_step_end(self, args, state, control, **kwargs):
-        if not self._is_rank0(state):
-            return control
-        if self.every_steps is None:
-            return control
-
-        if state.global_step > 0 and (state.global_step % self.every_steps) == 0:
-            model = kwargs.get("model", None)
-            if model is not None:
-                self._run_eval(args, state, model)
-        return control
-
-    def on_log(self, args, state, control, logs=None, **kwargs):
-        if not self._is_rank0(state):
-            return control
-        if self.every_logs is None:
-            return control
-
-        self._log_count += 1
-        if (self._log_count % self.every_logs) == 0:
-            model = kwargs.get("model", None)
-            if model is not None:
-                self._run_eval(args, state, model)
-        return control
-
-    def on_train_end(self, args, state, control, **kwargs):
-        if not self._is_rank0(state):
-            return control
-        model = kwargs.get("model", None)
-        if model is not None:
-            if self.verbose:
-                print("[MedusaCallback] FINAL eval at train end", flush=True)
-            self._run_eval(args, state, model)
-        return control
-
-
-        
 # -------------------------
 # Custom Trainer (Fixes Log Flooding & Shape Errors)
 # -------------------------
@@ -524,28 +448,52 @@ class MedusaTrainer(Trainer):
 
         return (total_loss, medusa_logits) if return_outputs else total_loss
 
-def get_mc_sim_7b_63():
-    return [[0], [0, 0], [1], [0, 1], [2], [0, 0, 0], [1, 0], [0, 2], [3], [0, 3], [4], [0, 4], [2, 0], [0, 5], [0, 0, 1], [5], [0, 6], [6], [0, 7], [0, 1, 0], [1, 1], [7], [0, 8], [0, 0, 2], [3, 0], [0, 9], [8], [9], [1, 0, 0], [0, 2, 0], [1, 2], [0, 0, 3], [4, 0], [2, 1], [0, 0, 4], [0, 0, 5], [0, 0, 0, 0], [0, 1, 1], [0, 0, 6], [0, 3, 0], [5, 0], [1, 3], [0, 0, 7], [0, 0, 8], [0, 0, 9], [6, 0], [0, 4, 0], [1, 4], [7, 0], [0, 1, 2], [2, 0, 0], [3, 1], [2, 2], [8, 0], [0, 5, 0], [1, 5], [1, 0, 1], [0, 2, 1], [9, 0], [0, 6, 0], [0, 0, 0, 1], [1, 6], [0, 7, 0]]
+# ============================================================================
+# HELPER: Get Medusa choices (future: load from config)
+# ============================================================================
+def get_medusa_choices(preset: str = "lite") -> List[List[int]]:
+    """Get Medusa tree choices by preset name."""
+    presets = {
+        "lite": MEDUSA_CHOICES_LITE,
+        "standard": MEDUSA_CHOICES_STANDARD,
+    }
+    return presets.get(preset, MEDUSA_CHOICES_LITE)
 
-# -------------------------
-# Main
-# -------------------------
+
+# ============================================================================
+# MAIN TRAINING FUNCTION
+# ============================================================================
 def main():
-    print(">>> Starting Training Script", flush=True)
+    """
+    Main training entry point.
+    
+    Flow:
+    1. Parse CLI arguments
+    2. Load datasets
+    3. Load model & tokenizer
+    4. Setup training
+    5. Train & evaluate
+    """
+    print(">>> Starting Medusa Head Training", flush=True)
+    
+    # Parse args
     parser = transformers.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
 
-    # --- FORCED LOGGING SETTING ---
-    # This guarantees the trainer doesn't log every step regardless of config files
-    training_args.logging_steps = 50 
-    training_args.disable_tqdm = True
+    # Override fixed settings
+    training_args.logging_steps = LOGGING_STEPS
+    training_args.disable_tqdm = TRAINER_DISABLE_TQDM
     training_args.remove_unused_columns = False
     
+    # Load model config
+    print(">>> Loading Model Config", flush=True)
     cfg = AutoConfig.from_pretrained(model_args.model_name_or_path)
     cfg.medusa_num_heads = training_args.medusa_num_heads
     cfg.medusa_num_layers = training_args.medusa_num_layers
     cfg.use_cache = False
 
+    # Load tokenizer
+    print(">>> Loading Tokenizer", flush=True)
     tok = AutoTokenizer.from_pretrained(
         model_args.model_name_or_path,
         model_max_length=training_args.model_max_length,
@@ -555,9 +503,9 @@ def main():
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
 
+    # Load model
+    print(">>> Loading MedusaLfm2Model", flush=True)
     dtype = torch.bfloat16 if model_args.torch_dtype == "bfloat16" else torch.float16
-
-    print(">>> Loading Model", flush=True)
     try:
         model = MedusaLfm2Model.from_pretrained(
             model_args.model_name_or_path,
@@ -571,18 +519,22 @@ def main():
             torch_dtype=dtype,
         )
 
+    # Freeze base, keep medusa_head trainable
+    trainable_count = 0
     for name, p in model.named_parameters():
-        p.requires_grad = name.startswith("medusa_head")
+        if name.startswith("medusa_head"):
+            p.requires_grad = True
+            trainable_count += 1
+        else:
+            p.requires_grad = False
+    print(f">>> Trainable parameters: {trainable_count} (medusa_head only)", flush=True)
 
-    print(">>> Loading Data", flush=True)
-    train_raw = load_json(data_args.data_path)
-    train_ds = ChatSupervisedDataset(train_raw, tok, training_args.model_max_length)
+    # Load datasets
+    print(">>> Loading Datasets", flush=True)
+    train_ds = ChatSupervisedDataset(train_hf, tok, training_args.model_max_length)
+    eval_ds = ChatSupervisedDataset(val_hf, tok, training_args.model_max_length)
 
-    eval_ds = None
-    if data_args.eval_data_path:
-        eval_raw = load_json(data_args.eval_data_path)
-        eval_ds = ChatSupervisedDataset(eval_raw, tok, training_args.model_max_length)
-
+    # Setup trainer
     trainer = MedusaTrainer(
         model=model,
         args=training_args,
@@ -591,29 +543,38 @@ def main():
         eval_dataset=eval_ds,
     )
 
-    prompts = [
-        "Explain speculative decoding in one paragraph.",
-        "Write 5 bullet points about transformers.",
-        "Tell me a story about a wolf and sheep.",
-        "Give me an idea for a cocktail recipe that is mild and sweet.",
-    ]
+    # Build eval prompts
+    print(">>> Building Evaluation Prompts", flush=True)
+    prompts = build_eval_prompts(
+        val_hf,
+        tok,
+        n=EVAL_PROMPT_SIZE,
+        seed=EVAL_PROMPT_SEED,
+    )
 
+    # Add eval callback
     trainer.add_callback(
         MedusaGenEvalCallback(
             tokenizer=tok,
             prompts=prompts,
-            every_steps=5,               # you’re using 5 now
+            every_steps=EVAL_EVERY_STEPS,
             max_new_tokens=128,
-            medusa_choices=get_mc_sim_7b_63(),
-            output_file="medusa_eval_log.jsonl",
+            medusa_choices=MEDUSA_CHOICES_LITE,  # Can be customized per run
+            posterior_threshold=0.02,
+            posterior_alpha=0.05,
+            output_file=EVAL_OUTPUT_FILE,
+            verbose=True,
         )
     )
 
-    print(">>> Starting Train Loop", flush=True)
+    # Train
+    print(">>> Starting Training Loop", flush=True)
     trainer.train()
 
-    print(">>> Saving Model", flush=True)
+    # Save
+    print(">>> Saving Model & Config", flush=True)
     os.makedirs(training_args.output_dir, exist_ok=True)
+    
     medusa_meta = {
         "base_model_name_or_path": model_args.model_name_or_path,
         "medusa_num_heads": training_args.medusa_num_heads,
@@ -626,6 +587,8 @@ def main():
     tok.save_pretrained(training_args.output_dir)
     medusa_sd = model.medusa_head.state_dict()
     save_file(medusa_sd, os.path.join(training_args.output_dir, "medusa_head.safetensors"))
+    
+    print(">>> Training complete!", flush=True)
     print(f"Saved medusa heads to: {training_args.output_dir}/medusa_head.safetensors")
 
 if __name__ == "__main__":
