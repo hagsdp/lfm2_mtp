@@ -117,8 +117,8 @@ def build_eval_prompts(dataset, tokenizer, n: int = 256, seed: int = 42) -> List
 def load_chat_datasets(dataset_name: str, train_size: int, val_size: int):
     """Load and subsample chat datasets."""
     print(f">>> Loading dataset: {dataset_name}", flush=True)
-    train_hf = load_dataset(dataset_name, split="train_sft", trust_remote_code=True)
-    val_hf = load_dataset(dataset_name, split="test_sft", trust_remote_code=True)
+    train_hf = load_dataset(dataset_name, split="train_sft")
+    val_hf = load_dataset(dataset_name, split="test_sft")
     
     train_hf = train_hf.select(range(min(train_size, len(train_hf))))
     val_hf = val_hf.select(range(min(val_size, len(val_hf))))
@@ -511,12 +511,14 @@ def main():
             model_args.model_name_or_path,
             config=cfg,
             dtype=dtype,
+            low_cpu_mem_usage=True,
         )
     except TypeError:
         model = MedusaLfm2Model.from_pretrained(
             model_args.model_name_or_path,
             config=cfg,
             torch_dtype=dtype,
+            low_cpu_mem_usage=True,
         )
 
     # Freeze base, keep medusa_head trainable
@@ -528,6 +530,15 @@ def main():
         else:
             p.requires_grad = False
     print(f">>> Trainable parameters: {trainable_count} (medusa_head only)", flush=True)
+
+    # Enable gradient checkpointing to reduce memory usage
+    if hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+        print(">>> Gradient checkpointing enabled", flush=True)
+
+    # Move model to GPU before trainer initialization (avoids fragmentation)
+    model = model.to(training_args.device)
+    print(f">>> Model moved to {training_args.device}", flush=True)
 
     # Load datasets
     print(">>> Loading Datasets", flush=True)
