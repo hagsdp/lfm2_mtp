@@ -59,7 +59,7 @@ except ImportError:
 # ============================================================================
 # Dataset configuration
 DATASET_NAME = "HuggingFaceH4/ultrachat_200k"
-DATASET_TRAIN_SIZE = 25000 # was 18000
+DATASET_TRAIN_SIZE = 30000 # was 18000
 DATASET_VAL_SIZE = 256
 EVAL_PROMPT_SIZE = 32
 EVAL_PROMPT_SEED = 42
@@ -67,6 +67,7 @@ EVAL_PROMPT_SEED = 42
 # Medusa configuration
 MEDUSA_CHOICES_LITE = [[0], [1], [2], [0, 0], [0, 1]]
 MEDUSA_CHOICES_STANDARD = [[0], [0, 0], [1], [0, 1], [2], [0, 0, 0], [1, 0], [0, 2]]
+MEDUSA_CHOICES_3HEADS = [[0], [0, 0], [1], [0, 1], [2], [0, 0, 0], [1, 0], [0, 2], [3], [0, 3], [4], [0, 4]]
 
 # Eval callback settings
 EVAL_EVERY_STEPS = 20
@@ -142,8 +143,21 @@ class DataArguments:
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
     model_max_length: int = field(default=2048)
+
     medusa_num_heads: int = field(default=2)
-    medusa_num_layers: int = field(default=1)
+    medusa_num_layers: int = field(default=2)
+
+    # new: capacity knobs
+    medusa_mlp_ratio: int = field(default=1)  # 1 = disabled, 2/4 adds width
+    medusa_vocab_bias: bool = field(default=True)
+
+    # new: eval knobs
+    eval_every_steps: int = field(default=20)
+    eval_prompt_size: int = field(default=32)
+    posterior_threshold: float = field(default=0.09)
+    posterior_alpha: float = field(default=0.3)
+
+    medusa_choices_preset: str = field(default="lite")  # lite/standard
     # Note: We will force logging_steps in main() to avoid config ambiguity
 
 # -------------------------
@@ -456,6 +470,7 @@ def get_medusa_choices(preset: str = "lite") -> List[List[int]]:
     presets = {
         "lite": MEDUSA_CHOICES_LITE,
         "standard": MEDUSA_CHOICES_STANDARD,
+        "3heads": MEDUSA_CHOICES_3HEADS,
     }
     return presets.get(preset, MEDUSA_CHOICES_LITE)
 
@@ -476,6 +491,8 @@ def main():
     """
     print(">>> Starting Medusa Head Training", flush=True)
     
+
+
     # Parse args
     parser = transformers.HfArgumentParser((ModelArguments, DataArguments, TrainingArguments))
     model_args, data_args, training_args = parser.parse_args_into_dataclasses()
@@ -490,7 +507,31 @@ def main():
     cfg = AutoConfig.from_pretrained(model_args.model_name_or_path)
     cfg.medusa_num_heads = training_args.medusa_num_heads
     cfg.medusa_num_layers = training_args.medusa_num_layers
+    cfg.medusa_mlp_ratio = training_args.medusa_mlp_ratio
+    cfg.medusa_vocab_bias = training_args.medusa_vocab_bias
     cfg.use_cache = False
+
+    os.makedirs(training_args.output_dir, exist_ok=True)
+
+    run_cfg = {
+        "model_args": vars(model_args),
+        "data_args": vars(data_args),
+        "training_args": training_args.to_dict(),
+        "constants": {
+            "DATASET_NAME": DATASET_NAME,
+            "DATASET_TRAIN_SIZE": DATASET_TRAIN_SIZE,
+            "DATASET_VAL_SIZE": DATASET_VAL_SIZE,
+            "EVAL_OUTPUT_FILE": EVAL_OUTPUT_FILE,
+        },
+        "slurm": {
+            "job_id": os.environ.get("SLURM_JOB_ID"),
+            "job_name": os.environ.get("SLURM_JOB_NAME"),
+            "node": os.environ.get("SLURMD_NODENAME"),
+        },
+    }
+
+    with open(os.path.join(training_args.output_dir, "run_config.json"), "w") as f:
+        json.dump(run_cfg, f, indent=2)
 
     # Load tokenizer
     print(">>> Loading Tokenizer", flush=True)
@@ -511,14 +552,12 @@ def main():
             model_args.model_name_or_path,
             config=cfg,
             dtype=dtype,
-            low_cpu_mem_usage=True,
         )
     except TypeError:
         model = MedusaLfm2Model.from_pretrained(
             model_args.model_name_or_path,
             config=cfg,
             torch_dtype=dtype,
-            low_cpu_mem_usage=True,
         )
 
     # Freeze base, keep medusa_head trainable
@@ -535,10 +574,6 @@ def main():
     if hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
         print(">>> Gradient checkpointing enabled", flush=True)
-
-    # Move model to GPU before trainer initialization (avoids fragmentation)
-    model = model.to(training_args.device)
-    print(f">>> Model moved to {training_args.device}", flush=True)
 
     # Load datasets
     print(">>> Loading Datasets", flush=True)
@@ -565,15 +600,17 @@ def main():
     )
 
     # Add eval callback
+    choices = get_medusa_choices(training_args.medusa_choices_preset)
+
     trainer.add_callback(
         MedusaGenEvalCallback(
             tokenizer=tok,
             prompts=prompts,
-            every_steps=EVAL_EVERY_STEPS,
+            every_steps=training_args.eval_every_steps,
             max_new_tokens=128,
-            medusa_choices=MEDUSA_CHOICES_LITE,  # Can be customized per run
-            posterior_threshold=0.09, # was 0.02
-            posterior_alpha=0.3, # was 0.05
+            medusa_choices=choices,
+            posterior_threshold=training_args.posterior_threshold,
+            posterior_alpha=training_args.posterior_alpha,
             output_file=EVAL_OUTPUT_FILE,
             verbose=True,
         )
