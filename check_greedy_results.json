@@ -1,0 +1,32 @@
+[
+  {
+    "sample_idx": 0,
+    "match": false,
+    "baseline_len": 30,
+    "medusa_len": 30
+  },
+  {
+    "sample_idx": 1,
+    "match": false,
+    "baseline_len": 30,
+    "medusa_len": 30
+  },
+  {
+    "sample_idx": 2,
+    "match": false,
+    "baseline_len": 30,
+    "medusa_len": 30
+  },
+  {
+    "sample_idx": 3,
+    "match": false,
+    "baseline_len": 30,
+    "medusa_len": 30
+  },
+  {
+    "sample_idx": 4,
+    "match": false,
+    "baseline_len": 30,
+    "medusa_len": 30
+  }
+]
