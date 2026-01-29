@@ -42,7 +42,7 @@ from transformers.models.lfm2.modeling_lfm2 import Lfm2HybridConvCache
 # -------------------------
 # Constants
 # -------------------------
-TOPK = 10  # placeholder; must match training of heads if baked into choices
+TOPK = 10  # placeholder; can be overridden by --topk
 
 
 # -------------------------
@@ -654,6 +654,21 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
             ]
         )
 
+        # Optional override to use fewer heads for speed experiments
+        self._medusa_heads_override: Optional[int] = None
+
+    def _medusa_heads_used(self) -> int:
+        if self._medusa_heads_override is not None:
+            return int(self._medusa_heads_override)
+        return int(self.medusa_num_heads)
+
+    @staticmethod
+    def _slice_medusa_logits(medusa_logits: torch.Tensor, heads: Optional[int]) -> torch.Tensor:
+        if heads is None:
+            return medusa_logits
+        h = int(heads)
+        return medusa_logits[:h]
+
 
     def _clone_lfm2_cache(self, pkv: "Lfm2HybridConvCache") -> "Lfm2HybridConvCache":
         """
@@ -1246,17 +1261,22 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         device = candidates.device
         X, L = candidates.shape
 
-        pos = torch.arange(prefix_len, prefix_len + L, device=device).view(1, -1).expand(X, -1)
-        attn = torch.ones((X, prefix_len + L), dtype=torch.long, device=device)
-        cache_pos = torch.arange(prefix_len, prefix_len + L, device=device)
+        base_pos = torch.arange(prefix_len, prefix_len + L, device=device)
+        pos = base_pos.view(1, -1).expand(X, -1)
+        cache_pos = base_pos
+        attn_base = torch.ones((1, prefix_len + L), dtype=torch.bool, device=device)
+        attn = attn_base.expand(X, -1)
 
         pkv = past_key_values
         if isinstance(pkv, Lfm2HybridConvCache):
-            pkv_rep = self._repeat_lfm2_cache(pkv, X)
+            if X == 1:
+                pkv_rep = self._clone_lfm2_cache_1(pkv) if return_cache else pkv
+            else:
+                pkv_rep = self._repeat_lfm2_cache(pkv, X)
         elif isinstance(pkv, (tuple, list)):
-            pkv_rep = self._repeat_past_key_values_legacy(pkv, X)
+            pkv_rep = self._repeat_past_key_values_legacy(pkv, X) if X > 1 else pkv
         elif hasattr(pkv, "batch_repeat_interleave"):
-            pkv_rep = pkv.batch_repeat_interleave(X)
+            pkv_rep = pkv.batch_repeat_interleave(X) if X > 1 else pkv
         else:
             raise TypeError(
                 f"Unsupported past_key_values type for batched verify: {type(pkv)}.\n"
@@ -1270,8 +1290,8 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                 past_key_values=pkv_rep,
                 position_ids=pos,
                 cache_position=cache_pos,
-                use_cache=True,
-                output_hidden_states=True,
+                use_cache=bool(return_cache),
+                output_hidden_states=bool(return_hidden_states),
                 medusa_forward=True,
                 return_dict=True,
             )
@@ -1285,7 +1305,7 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                 past_key_values=pkv_rep,
                 position_ids=pos,
                 cache_position=cache_pos,
-                use_cache=True,
+                use_cache=bool(return_cache),
                 output_hidden_states=bool(return_hidden_states),
                 return_dict=True,
             )
@@ -1363,11 +1383,13 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         input_ids = input_ids.clone()
 
         # Validate medusa choices against model head count and TOPK.
-        _validate_medusa_choices(medusa_choices, num_heads=self.medusa_num_heads, topk=TOPK)
+        _validate_medusa_choices(medusa_choices, num_heads=self._medusa_heads_used(), topk=TOPK)
 
         buffers = generate_medusa_buffers(medusa_choices, device=device)
         t0_prefill = time.perf_counter()
         medusa_logits, logits, pkv = self._prefill(input_ids)
+        if self._medusa_heads_override is not None:
+            medusa_logits = self._slice_medusa_logits(medusa_logits, self._medusa_heads_override)
         t1_prefill = time.perf_counter()
         print(type(pkv))
         if debug:
@@ -1538,6 +1560,8 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                     self._trim_lfm2_attention_cache(pkv, prefix_len + accepted_now)
                     logits = logits_tree[best_idx : best_idx + 1, accept_len : accept_len + 1, :].contiguous()
                     if medusa_logits_tree is not None:
+                        if self._medusa_heads_override is not None:
+                            medusa_logits_tree = self._slice_medusa_logits(medusa_logits_tree, self._medusa_heads_override)
                         medusa_logits = medusa_logits_tree[:, best_idx : best_idx + 1, accept_len : accept_len + 1, :].contiguous()
                     else:
                         tok = accepted[-1].view(1, 1)
@@ -1557,6 +1581,8 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                         pkv = outputs_step.past_key_values
                         logits = logits_step[:, -1:, :].contiguous()
                         medusa_logits = medusa_logits_step[:, :, -1:, :].contiguous()
+                        if self._medusa_heads_override is not None:
+                            medusa_logits = self._slice_medusa_logits(medusa_logits, self._medusa_heads_override)
                 else:
                     use_steps = False
                     steps_len = None
@@ -1602,6 +1628,8 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                         self._trim_lfm2_attention_cache(pkv, prefix_len + accepted_now)
                         logits = logits_tree[best_idx : best_idx + 1, accept_len : accept_len + 1, :].contiguous()
                         if medusa_logits_tree is not None:
+                            if self._medusa_heads_override is not None:
+                                medusa_logits_tree = self._slice_medusa_logits(medusa_logits_tree, self._medusa_heads_override)
                             medusa_logits = medusa_logits_tree[:, best_idx : best_idx + 1, accept_len : accept_len + 1, :].contiguous()
                         else:
                             tok = accepted[-1].view(1, 1)
@@ -1621,6 +1649,8 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                             pkv = outputs_step.past_key_values
                             logits = logits_step[:, -1:, :].contiguous()
                             medusa_logits = medusa_logits_step[:, :, -1:, :].contiguous()
+                            if self._medusa_heads_override is not None:
+                                medusa_logits = self._slice_medusa_logits(medusa_logits, self._medusa_heads_override)
             else:
                 t0_replay = time.perf_counter()
                 if accepted_now > 0:
@@ -1732,7 +1762,7 @@ def check_verify_compare(model, tokenizer, prompt, device):
     Compare batched vs slow verification with timing and diff stats.
     """
     print("\n[CHECK] batched vs slow verification (timed)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -1813,70 +1843,9 @@ def check_verify_compare(model, tokenizer, prompt, device):
     except Exception as e:
         print(f"  - baseline greedy failed: {type(e).__name__}: {e}")
 
-    # Medusa generate comparison (slow vs batched verify) for longer output
+    # Medusa generate (single-pass, no replay) for longer output
     try:
         gen_len = 64
-        t0s = time.perf_counter()
-        out_s, stats_s = model.medusa_generate(
-            input_ids=input_ids,
-            medusa_choices=choices,
-            temperature=0.0,
-            max_new_tokens=gen_len,
-            verify_mode="slow",
-            cache_strategy="replay",
-            single_pass_cache=False,
-            return_stats=True,
-        )
-        t1s = time.perf_counter()
-        t0b = time.perf_counter()
-        out_b, stats_b = model.medusa_generate(
-            input_ids=input_ids,
-            medusa_choices=choices,
-            temperature=0.0,
-            max_new_tokens=gen_len,
-            verify_mode="batched",
-            cache_strategy="replay",
-            single_pass_cache=False,
-            return_stats=True,
-        )
-        t1b = time.perf_counter()
-        txt_s = tokenizer.decode(out_s[0, input_ids.shape[1] :], skip_special_tokens=True)
-        txt_b = tokenizer.decode(out_b[0, input_ids.shape[1] :], skip_special_tokens=True)
-        toks_s = int(out_s.shape[1] - input_ids.shape[1])
-        toks_b = int(out_b.shape[1] - input_ids.shape[1])
-        print(f"  - medusa slow time (s):   {t1s - t0s:.4f}")
-        print(f"  - medusa batch time (s):  {t1b - t0b:.4f}")
-        if t1s > t0s:
-            print(f"  - medusa slow tokens/s:   {toks_s / (t1s - t0s):.2f}")
-        if t1b > t0b:
-            print(f"  - medusa batch tokens/s:  {toks_b / (t1b - t0b):.2f}")
-        print(f"  - medusa slow text:  {txt_s!r}")
-        print(f"  - medusa batch text: {txt_b!r}")
-        if stats_s is not None:
-            print(
-                f"  - medusa slow tokens: {stats_s.get('accepted_total', None)} "
-                f"steps: {stats_s.get('steps', None)} avg_accept_len: {stats_s.get('avg_accept_len', None)}"
-            )
-            print(
-                f"  - medusa slow timing (s): prefill={stats_s.get('t_prefill_s'):.4f} "
-                f"draft={stats_s.get('t_draft_s'):.4f} verify={stats_s.get('t_verify_s'):.4f} "
-                f"select={stats_s.get('t_select_s'):.4f} replay={stats_s.get('t_replay_s'):.4f}"
-            )
-            if stats_s.get("accepted_lengths") is not None:
-                print(f"  - medusa slow accepted_lengths: {stats_s.get('accepted_lengths')}")
-        if stats_b is not None:
-            print(
-                f"  - medusa batch tokens: {stats_b.get('accepted_total', None)} "
-                f"steps: {stats_b.get('steps', None)} avg_accept_len: {stats_b.get('avg_accept_len', None)}"
-            )
-            print(
-                f"  - medusa batch timing (s): prefill={stats_b.get('t_prefill_s'):.4f} "
-                f"draft={stats_b.get('t_draft_s'):.4f} verify={stats_b.get('t_verify_s'):.4f} "
-                f"select={stats_b.get('t_select_s'):.4f} replay={stats_b.get('t_replay_s'):.4f}"
-            )
-            if stats_b.get("accepted_lengths") is not None:
-                print(f"  - medusa batch accepted_lengths: {stats_b.get('accepted_lengths')}")
-
         # Single-pass cache (no replay): probe_branch_cache + select best row
         t0p = time.perf_counter()
         out_p, stats_p = model.medusa_generate(
@@ -1907,7 +1876,14 @@ def check_verify_compare(model, tokenizer, prompt, device):
                 f"select={stats_p.get('t_select_s'):.4f} replay={stats_p.get('t_replay_s'):.4f}"
             )
             if stats_p.get("accepted_lengths") is not None:
-                print(f"  - medusa single-pass accepted_lengths: {stats_p.get('accepted_lengths')}")
+                accepted = stats_p.get("accepted_lengths")
+                print(f"  - medusa single-pass accepted_lengths: {accepted}")
+                # Per-step cumulative acceptance table (skip visualization)
+                print("  - accepted lengths table (step, accepted, cumulative):")
+                total = 0
+                for i, n in enumerate(accepted, start=1):
+                    total += int(n)
+                    print(f"    step {i:02d}: +{int(n)} => {total}")
     except Exception as e:
         print(f"  - medusa generate compare failed: {type(e).__name__}: {e}")
 
@@ -1919,7 +1895,7 @@ def check_verify_vs_full(model, tokenizer, prompt, device, max_candidates: int =
     for the same prompt+candidate sequences.
     """
     print("\n[CHECK] slow verify vs full forward logits")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -1976,7 +1952,7 @@ def check_verify_vs_full_layerwise(model, tokenizer, prompt, device, max_candida
     This pinpoints the first layer where divergence begins.
     """
     print("\n[CHECK] slow verify vs full forward (layerwise)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -2052,7 +2028,7 @@ def check_single_pass_vs_replay_layerwise(model, tokenizer, prompt, device, max_
     and comparing per-layer hidden states/logits.
     """
     print("\n[CHECK] single-pass cache vs replay (layerwise)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -2281,7 +2257,7 @@ def check_layer_type_logit_diffs(model, tokenizer, prompt, device):
     Uses last-position logits for each layer output.
     """
     print("\n[CHECK] layer-type logit diffs (batched vs slow, last position)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     print(f"  - choices: count={len(choices)} max_depth={max(len(c) for c in choices)} TOPK={TOPK}")
 
@@ -2484,7 +2460,7 @@ def check_cache_flow_diagram(model, tokenizer, prompt, device):
     Uses one prefill and one verify step to show actual shapes.
     """
     print("\n[CHECK] cache flow diagram (shapes + flow)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     max_depth = max(len(c) for c in choices)
     print(f"  - choices: count={len(choices)} max_depth={max_depth} TOPK={TOPK}")
@@ -3085,7 +3061,7 @@ def check_medusa_single_pass(model, tokenizer, prompt, device):
     Requires patched conv chunk path for correctness.
     """
     print("\n[CHECK] medusa single-pass (no replay)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"), num_heads=model._medusa_heads_used())
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     max_depth = max(len(c) for c in choices)
     print(f"  - choices: count={len(choices)} max_depth={max_depth} TOPK={TOPK}")
@@ -3357,7 +3333,7 @@ def check_medusa_head_info(medusa_head_path: str):
     print(f"  - per-head layer indices: { {h: sorted(list(v)) for h, v in per_head_layers.items()} }")
 
 
-def get_medusa_choices(preset: str) -> List[List[int]]:
+def get_medusa_choices(preset: str, num_heads: int = 3) -> List[List[int]]:
     """
     Preset Medusa choices (tree paths).
     small: depth1 only (X=3, L=2)
@@ -3366,21 +3342,21 @@ def get_medusa_choices(preset: str) -> List[List[int]]:
     """
     preset = (preset or "small").lower()
     if preset == "small":
-        return [[0], [1], [2]]
+        return [[i] for i in range(num_heads)]
     if preset == "medium":
-        choices = [[0], [1], [2]]
-        for a in range(3):
-            for b in range(3):
+        choices = [[i] for i in range(num_heads)]
+        for a in range(num_heads):
+            for b in range(num_heads):
                 choices.append([a, b])
         return choices
     if preset == "large":
-        choices = [[0], [1], [2]]
-        for a in range(3):
-            for b in range(3):
+        choices = [[i] for i in range(num_heads)]
+        for a in range(num_heads):
+            for b in range(num_heads):
                 choices.append([a, b])
-        for a in range(3):
-            for b in range(3):
-                for c in range(3):
+        for a in range(num_heads):
+            for b in range(num_heads):
+                for c in range(num_heads):
                     choices.append([a, b, c])
         return choices
     raise ValueError(f"Unknown medusa_choices preset: {preset}")
@@ -3481,6 +3457,8 @@ def main():
         choices=["small", "medium", "large"],
         help="Preset for medusa choices: small/medium/large",
     )
+    parser.add_argument("--topk", type=int, default=None, help="Override Medusa TOPK for candidate expansion.")
+    parser.add_argument("--medusa_heads", type=int, default=None, help="Use only the first N Medusa heads.")
     args = parser.parse_args()
 
     det_prev = None
@@ -3525,6 +3503,13 @@ def main():
         print(f"[medusa_head] heads={model.medusa_num_heads} layers={model.medusa_num_layers}")
     model._medusa_choices_preset = args.medusa_choices_preset
     model._debug_diffs = bool(args.debug_diffs)
+    if args.topk is not None:
+        global TOPK
+        TOPK = int(args.topk)
+        print(f"[config] TOPK set to {TOPK}")
+    if args.medusa_heads is not None:
+        model._medusa_heads_override = int(args.medusa_heads)
+        print(f"[config] medusa_heads override = {model._medusa_heads_override}")
 
     # Override prompt from UltraChat if requested
     if args.prompt_ultrachat:
