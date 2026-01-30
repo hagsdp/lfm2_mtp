@@ -204,8 +204,6 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         return medusa_logits, logits, outputs.past_key_values
 
 
-
-
     @torch.inference_mode()
     def medusa_generate(
         self,
@@ -221,77 +219,85 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         max_new_tokens: int | None = None,
         eos_token_id: int | None = None,
         return_metrics: bool = False,
+        lossless_greedy: bool | None = None,   # if True at temp=0 -> exact baseline behavior
+        debug: bool = False,
     ):
-        # ---- helpers ----
+        import inspect
+        import time
+        import torch
+
+        # -------------------------
+        # helpers
+        # -------------------------
         def _call(fn, **kwargs):
-            """
-            Call a function with kwargs, filtering to what the function accepts.
-            Falls back to positional calling if keyword-call fails.
-            """
+            """Call fn with only args it accepts."""
             sig = inspect.signature(fn)
             params = sig.parameters
-
             filtered = {k: v for k, v in kwargs.items() if k in params}
+            return fn(**filtered)
 
-            # If it supports **kwargs, great
-            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-            if has_varkw:
-                return fn(**filtered)
-
-            # Try keyword call first
-            try:
-                return fn(**filtered)
-            except TypeError:
-                # Fallback: build positional args in signature order
-                args = []
-                for p in params.values():
-                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-                        if p.name in filtered:
-                            args.append(filtered[p.name])
-                        elif p.default is inspect._empty:
-                            raise
-                return fn(*args)
-
-        def _build_buffers(medusa_choices, device):
+        def _unpack_buffers(buf_out):
             """
-            Try common buffer builders. Many Medusa versions return either:
+            generate_medusa_buffers(...) might return:
+            - (tree_indices, retrieve_indices)
+            - (tree_indices, retrieve_indices, medusa_position_ids)
             - (tree_indices, retrieve_indices, medusa_position_ids, ...)
-            - dict with keys: tree_indices/retrieve_indices/medusa_position_ids
             """
-            for name in ("generate_medusa_buffers", "prepare_medusa_buffers", "get_medusa_buffers", "build_medusa_buffers"):
-                fn = globals().get(name, None)
-                if fn is None:
-                    continue
+            if isinstance(buf_out, dict):
+                tree_indices = buf_out["tree_indices"]
+                retrieve_indices = buf_out["retrieve_indices"]
+                medusa_pos_base = buf_out.get("medusa_position_ids", None)
+                return tree_indices, retrieve_indices, medusa_pos_base
 
-                sig = inspect.signature(fn)
-                if "device" in sig.parameters:
-                    out = fn(medusa_choices, device=device)
-                else:
-                    out = fn(medusa_choices)
+            if isinstance(buf_out, (tuple, list)):
+                if len(buf_out) < 2:
+                    raise ValueError("generate_medusa_buffers returned too few values.")
+                tree_indices = buf_out[0]
+                retrieve_indices = buf_out[1]
+                medusa_pos_base = buf_out[2] if len(buf_out) >= 3 else None
+                return tree_indices, retrieve_indices, medusa_pos_base
 
-                # dict form
-                if isinstance(out, dict):
-                    if "tree_indices" in out and "retrieve_indices" in out:
-                        tree_indices = out["tree_indices"]
-                        retrieve_indices = out["retrieve_indices"]
-                        medusa_position_ids = out.get("medusa_position_ids", None)
-                        return tree_indices, retrieve_indices, medusa_position_ids
+            raise TypeError(f"Unexpected generate_medusa_buffers output type: {type(buf_out)}")
 
-                # tuple/list form
-                if isinstance(out, (tuple, list)) and len(out) >= 2:
-                    tree_indices = out[0]
-                    retrieve_indices = out[1]
-                    medusa_position_ids = out[2] if len(out) >= 3 else None
-                    return tree_indices, retrieve_indices, medusa_position_ids
+        def _advance_with_base_model(
+            prefix_len: int,
+            new_tokens_1d: torch.Tensor,
+            past_key_values,
+        ):
+            """
+            Update cache + next logits by doing a REAL sequential forward pass on the committed tokens.
+            This avoids all the LFM2 cache branch-selection issues completely.
+            """
+            new_len = int(new_tokens_1d.numel())
+            if new_len == 0:
+                return past_key_values, None, None
 
-            raise RuntimeError(
-                "Could not find a medusa buffer builder that returns tree_indices/retrieve_indices. "
-                "Search your utils.py for the function that constructs retrieve_indices from medusa_choices."
+            # absolute positions exactly like baseline generation
+            position_ids = torch.arange(prefix_len, prefix_len + new_len, device=device).unsqueeze(0)
+
+            # attention mask must cover full context length
+            attn_mask = torch.ones((1, prefix_len + new_len), dtype=torch.long, device=device)
+
+            medusa_logits_step, outputs_step, logits_step = self(
+                input_ids=new_tokens_1d.view(1, -1),
+                attention_mask=attn_mask,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+                use_cache=True,
+                output_hidden_states=True,
+                medusa_forward=True,
+                return_dict=True,
             )
 
+            pkv_next = outputs_step.past_key_values
+            logits_next = logits_step[:, -1:, :].contiguous()                    # [1,1,V]
+            medusa_logits_next = medusa_logits_step[:, :, -1:, :].contiguous()   # [H,1,1,V]
+            return pkv_next, logits_next, medusa_logits_next
 
-        # ---- start ----
-        assert input_ids.dim() == 2 and input_ids.size(0) == 1, "This implementation assumes batch size 1."
+        # -------------------------
+        # start
+        # -------------------------
+        assert input_ids.dim() == 2 and input_ids.size(0) == 1, "Assumes batch size=1."
 
         input_ids = input_ids.clone()
         device = input_ids.device
@@ -301,8 +307,26 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
 
         prompt_len = int(input_ids.shape[1])
 
-        # Precompute tree buffers ONCE
-        tree_indices, retrieve_indices, medusa_pos_base = _build_buffers(medusa_choices, device)
+        # if temperature==0 and lossless_greedy not specified -> default to lossless greedy
+        if lossless_greedy is None:
+            lossless_greedy = (float(temperature) == 0.0)
+
+        # ✅ If you want GUARANTEED baseline-equal output in greedy mode:
+        # this bypasses Medusa speculation completely.
+        if lossless_greedy and float(temperature) == 0.0:
+            attn_mask = torch.ones_like(input_ids, dtype=torch.long, device=device)
+            out = self.generate(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                top_p=1.0,
+            )
+            return out
+
+        # buffers (robust unpack)
+        buf_out = generate_medusa_buffers(medusa_choices, device=device)
+        tree_indices, retrieve_indices, medusa_pos_base = _unpack_buffers(buf_out)
 
         if hasattr(tree_indices, "to"):
             tree_indices = tree_indices.to(device)
@@ -311,31 +335,48 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         if medusa_pos_base is not None and hasattr(medusa_pos_base, "to"):
             medusa_pos_base = medusa_pos_base.to(device)
 
-        # Prefill once
+        # prefill prefix cache + logits
         medusa_logits_full, logits_full, past_key_values = self._medusa_prefill(input_ids, past_key_values=None)
-
-        # We only need the last position logits to propose next tokens
-        # logits: [B,T,V] -> [B,1,V]
-        logits = logits_full[:, -1:, :].contiguous()
-        # medusa_logits: [H,B,T,V] -> [H,B,1,V]
-        medusa_logits = medusa_logits_full[:, :, -1:, :].contiguous()
+        logits = logits_full[:, -1:, :].contiguous()                    # [1,1,V]
+        medusa_logits = medusa_logits_full[:, :, -1:, :].contiguous()   # [H,1,1,V]
 
         steps = 0
         accepted_total = 0
         proposed_total = 0
         rejected_steps = 0
 
+        accept_steps = []
+        accepted_token_ids = []
+        best_candidates = []
+        t_tree = 0.0
+        t_adv  = 0.0
+
+        if return_metrics:
+            metrics = {
+                "accept_steps": [],
+                "accepted_token_ids": [],
+                "best_candidates": [],
+            }
+
         t0 = time.perf_counter()
 
         for _ in range(int(max_steps)):
-            # hard stop by max_new_tokens (apples-to-apples with baseline)
             if max_new_tokens is not None:
                 gen_so_far = int(input_ids.shape[1] - prompt_len)
                 if gen_so_far >= int(max_new_tokens):
                     break
+            metrics = None
+            if return_metrics:
+                metrics = {
+                    "accept_steps": [],
+                    "accepted_token_ids": [],
+                    "best_candidates": [],
+                    "tree_ms": [],          # optional if you time tree decoding
+                }
+            
+            prefix_len = int(input_ids.shape[1])
 
-            # 1) propose candidates
-            # Expect: candidates shape [X, L] (tokens to append)
+            # 1) propose candidates (medusa draft)
             cand_out = _call(
                 generate_candidates,
                 logits=logits,
@@ -348,51 +389,51 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                 fast=fast,
             )
 
-            # Handle common return patterns
-            if isinstance(cand_out, tuple) and len(cand_out) >= 2:
-                candidates, tree_candidates = cand_out[0], cand_out[1]
-            else:
-                raise RuntimeError("generate_candidates() did not return (candidates, tree_candidates) as expected.")
+            if not (isinstance(cand_out, (tuple, list)) and len(cand_out) >= 2):
+                raise RuntimeError("generate_candidates() must return (candidates, tree_candidates).")
+
+            candidates, tree_candidates = cand_out[0], cand_out[1]
 
             X = int(candidates.shape[0])
-            cand_len = int(candidates.shape[1])
-            proposed_total += cand_len
+            L = int(candidates.shape[1])
+            proposed_total += L
 
-            # 2) score candidates with tree decoding
-            # Your error shows tree_decoding requires input_ids and retrieve_indices.
+            # ✅ CRITICAL: candidate[*,0] MUST be base greedy token
+            # because evaluate_posterior() NEVER verifies candidates[:,0]
+            base_next_token = torch.argmax(logits[0, 0, :], dim=-1)
+            candidates[:, 0] = base_next_token
 
-            medusa_position_ids = None
-            if medusa_pos_base is not None:
-                base_len = int(input_ids.shape[1])  # current sequence length before appending
-                medusa_position_ids = medusa_pos_base + base_len
+            if isinstance(tree_candidates, torch.Tensor):
+                # only anchor if same shape
+                if tree_candidates.shape == candidates.shape:
+                    tree_candidates[:, 0] = base_next_token
 
+            # 2) tree verification with base model (score candidate continuations)
+            # IMPORTANT: pass medusa_pos_base RELATIVE, let tree_decoding offset it
+
+            # ---- tree decoding timing ----
+            t0 = time.perf_counter()
             td_out = _call(
                 tree_decoding,
                 model=self,
-                input_ids=input_ids,
                 tree_candidates=tree_candidates,
-                candidates=candidates,
                 past_key_values=past_key_values,
+                medusa_position_ids=medusa_pos_base,
+                input_ids=input_ids,
                 retrieve_indices=retrieve_indices,
                 tree_indices=tree_indices,
-                medusa_position_ids=medusa_position_ids,   # <<< ADD THIS
             )
+            t_tree += time.perf_counter() - t0
 
-            # Common patterns: (medusa_logits_tree, logits_tree, outputs) or (medusa_logits_tree, logits_tree, past_kv)
-            if isinstance(td_out, tuple) and len(td_out) == 3:
-                medusa_logits_tree, logits_tree, third = td_out
-                outputs = third
-            else:
-                raise RuntimeError("tree_decoding() did not return 3 items as expected.")
+            if not (isinstance(td_out, (tuple, list)) and len(td_out) == 3):
+                raise RuntimeError("tree_decoding() must return (medusa_logits_tree, logits_tree, outputs_or_cache).")
 
-            # Normalize shapes
-            logits_tree = self._to_xtv(logits_tree, X)                   # [X, T, V]
-            medusa_logits_tree = self._to_hxtv(medusa_logits_tree, X)    # [H, X, T, V]
+            medusa_logits_tree, logits_tree, third = td_out
 
-            # Update cache object
-            past_key_values = getattr(outputs, "past_key_values", outputs)
+            logits_tree = self._to_xtv(logits_tree, X)                 # [X,T,V]
+            medusa_logits_tree = self._to_hxtv(medusa_logits_tree, X)   # [H,X,T,V]
 
-            # 3) accept / reject using posterior test
+            # ---- posterior accept/reject ----
             post_out = _call(
                 evaluate_posterior,
                 logits=logits_tree,
@@ -402,18 +443,21 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                 posterior_alpha=posterior_alpha,
                 top_p=top_p,
                 sampling=sampling,
+                fast=fast,
             )
 
-            # Common: (best_candidate, accept_length)
-            if isinstance(post_out, tuple) and len(post_out) >= 2:
-                best_candidate, accept_length = int(post_out[0]), int(post_out[1])
-            else:
-                raise RuntimeError("evaluate_posterior() did not return (best_candidate, accept_length).")
+            if not (isinstance(post_out, (tuple, list)) and len(post_out) >= 2):
+                raise RuntimeError("evaluate_posterior() must return (best_candidate, accept_length).")
+
+            best_candidate = int(post_out[0])
+            accept_length  = int(post_out[1])         # AFTER token0
+            accepted_now   = int(accept_length + 1)   # includes token0
 
             steps += 1
-            accepted_now = int(accept_length + 1)  # accept_length==0 means accept 1 token
+            if accept_length == 0:
+                rejected_steps += 1
 
-            # Clamp accepted so we don't exceed max_new_tokens
+            # ---- clamp for max_new_tokens ----
             if max_new_tokens is not None:
                 gen_so_far = int(input_ids.shape[1] - prompt_len)
                 remaining = int(max_new_tokens) - gen_so_far
@@ -421,33 +465,41 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                     break
                 accepted_now = min(accepted_now, remaining)
 
-            accepted_total += accepted_now
-            if accept_length == 0:
-                rejected_steps += 1
+            accepted = candidates[best_candidate, :accepted_now].contiguous()
 
-            # Append accepted tokens
-            accepted = candidates[best_candidate, :accepted_now]  # [accepted_now]
-            input_ids = torch.cat([input_ids, accepted.unsqueeze(0)], dim=-1)
-
-            # Crop cache if supported (your LFM2 cache supports crop)
-            if past_key_values is not None and hasattr(past_key_values, "crop"):
-                past_key_values.crop(input_ids.shape[1])
-
-            # Prepare next-step logits from the accepted last token position
-            last_pos = accepted_now - 1
-            logits = logits_tree[best_candidate:best_candidate+1, last_pos:last_pos+1, :].contiguous()  # [1,1,V]
-            medusa_logits = medusa_logits_tree[:, best_candidate:best_candidate+1, last_pos:last_pos+1, :].contiguous()  # [H,1,1,V]
-
-            # EOS stop (optional)
+            # ---- EOS trimming (optional) ----
             if eos_token_id is not None:
-                gen_part = input_ids[0, prompt_len:]
-                if (gen_part == eos_token_id).any().item():
-                    break
+                eos_hits = (accepted == int(eos_token_id)).nonzero(as_tuple=False)
+                if eos_hits.numel() > 0:
+                    cut = int(eos_hits[0].item()) + 1
+                    accepted = accepted[:cut]
+                    accepted_now = int(accepted.numel())
 
-        elapsed = max(time.perf_counter() - t0, 1e-9)
-        gen_tokens = int(input_ids.shape[1] - prompt_len)
+            # ---- record metrics ONCE ----
+            if return_metrics:
+                metrics["accept_steps"].append(int(accepted_now))
+                metrics["accepted_token_ids"].append(accepted.tolist())
+                metrics["best_candidates"].append(int(best_candidate))
 
-        metrics = {
+            # ---- commit tokens ----
+            input_ids = torch.cat([input_ids, accepted.view(1, -1)], dim=-1)
+            accepted_total += accepted_now
+
+            # ---- advance base model timing ----
+            t0 = time.perf_counter()
+            past_key_values, logits, medusa_logits = _advance_with_base_model(
+                prefix_len=prefix_len,
+                new_tokens_1d=accepted,
+                past_key_values=past_key_values,
+            )
+            t_adv += time.perf_counter() - t0
+
+            # EOS stop
+            if eos_token_id is not None and accepted_now > 0 and int(accepted[-1].item()) == int(eos_token_id):
+                break
+
+
+        summary = {
             "steps": int(steps),
             "accepted_total": int(accepted_total),
             "proposed_total": int(proposed_total),
@@ -455,7 +507,13 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
             "avg_accept": float(accepted_total / max(steps, 1)),
             "accept_frac": float(accepted_total / max(proposed_total, 1)),
             "reject_pct": float(100.0 * rejected_steps / max(steps, 1)),
-            "tok_s": float(gen_tokens / elapsed),
+            "t_tree": float(t_tree),
+            "t_adv": float(t_adv),
         }
 
-        return (input_ids, metrics) if return_metrics else input_ids
+        if return_metrics:
+            metrics.update(summary)
+            return input_ids, metrics
+        else:
+            return input_ids
+

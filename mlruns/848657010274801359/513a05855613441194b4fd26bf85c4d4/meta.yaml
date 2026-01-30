@@ -1,0 +1,14 @@
+artifact_uri: file:///home/opa_hector.arroyo@openchip.local/projects/lfm2-mtp/mlruns/848657010274801359/513a05855613441194b4fd26bf85c4d4/artifacts
+end_time: null
+entry_point_name: ''
+experiment_id: '848657010274801359'
+lifecycle_stage: active
+run_id: 513a05855613441194b4fd26bf85c4d4
+run_name: medusa_3368
+source_name: ''
+source_type: 4
+source_version: ''
+start_time: 1769016283016
+status: 1
+tags: []
+user_id: opa_hector.arroyo@openchip.local

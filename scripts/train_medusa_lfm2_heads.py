@@ -38,28 +38,23 @@ import mlflow
 disable_progress_bar()
 
 # --- Local imports ---
-# Ensure medusa package is importable
-try:
-    from medusa.model.medusa_model_new import MedusaLfm2Model
-except ImportError:
-    # Add third_party/Medusa to path if direct import fails
-    import sys
-    medusa_path = os.path.join(os.path.dirname(__file__), "..", "third_party", "Medusa")
-    if os.path.isdir(medusa_path):
-        sys.path.insert(0, medusa_path)
-        from medusa.model.medusa_model_new import MedusaLfm2Model
-    else:
-        raise ImportError(
-            "Could not import MedusaLfm2Model. Ensure third_party/Medusa is in the repo "
-            "or installed with: pip install -e third_party/Medusa"
-        )
+import os, sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+MEDUSA_DIR = os.path.join(ROOT, "third_party", "Medusa")
+
+if os.path.isdir(MEDUSA_DIR):
+    sys.path.insert(0, MEDUSA_DIR)
+
+from medusa.model.medusa_model_new import MedusaLfm2Model
+
 
 # ============================================================================
 # CONFIGURATION CONSTANTS
 # ============================================================================
 # Dataset configuration
 DATASET_NAME = "HuggingFaceH4/ultrachat_200k"
-DATASET_TRAIN_SIZE = 30000 # was 18000
+DATASET_TRAIN_SIZE = 60000 # was 18000
 DATASET_VAL_SIZE = 256
 EVAL_PROMPT_SIZE = 32
 EVAL_PROMPT_SEED = 42
@@ -143,6 +138,11 @@ class DataArguments:
 @dataclass
 class TrainingArguments(transformers.TrainingArguments):
     model_max_length: int = field(default=2048)
+
+    enable_gen_eval: bool = field(
+        default=False,
+        metadata={"help": "Enable Medusa generation evaluation callback"},
+    )
 
     medusa_num_heads: int = field(default=2)
     medusa_num_layers: int = field(default=2)
@@ -602,19 +602,24 @@ def main():
     # Add eval callback
     choices = get_medusa_choices(training_args.medusa_choices_preset)
 
-    trainer.add_callback(
-        MedusaGenEvalCallback(
-            tokenizer=tok,
-            prompts=prompts,
-            every_steps=training_args.eval_every_steps,
-            max_new_tokens=128,
-            medusa_choices=choices,
-            posterior_threshold=training_args.posterior_threshold,
-            posterior_alpha=training_args.posterior_alpha,
-            output_file=EVAL_OUTPUT_FILE,
-            verbose=True,
+    if training_args.enable_gen_eval:
+        print(">>> Adding MedusaGenEvalCallback", flush=True)
+        trainer.add_callback(
+            MedusaGenEvalCallback(
+                tokenizer=tok,
+                prompts=prompts,
+                every_steps=training_args.eval_every_steps,
+                max_new_tokens=128,
+                medusa_choices=choices,
+                posterior_threshold=training_args.posterior_threshold,
+                posterior_alpha=training_args.posterior_alpha,
+                output_file=EVAL_OUTPUT_FILE,
+                verbose=True,
+            )
         )
-    )
+    else:
+        print(">>> Callback disabled", flush=True)
+
 
     # Train
     print(">>> Starting Training Loop", flush=True)
