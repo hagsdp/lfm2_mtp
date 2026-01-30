@@ -1908,6 +1908,60 @@ def check_verify_compare(model, tokenizer, prompt, device):
             )
             if stats_p.get("accepted_lengths") is not None:
                 print(f"  - medusa single-pass accepted_lengths: {stats_p.get('accepted_lengths')}")
+            # Per-layer timing breakdown (baseline vs verify)
+            try:
+                def _time_layers(run_fn):
+                    layer_times = {}
+                    hooks = []
+                    # Ensure GPU timing is accurate.
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+
+                    for li, layer in enumerate(getattr(model.model, "layers", [])):
+                        layer_type = "attn" if hasattr(layer, "self_attn") else "conv"
+                        start_key = f"_{li}_start"
+
+                        def _pre_hook(mod, inp, layer_type=layer_type, start_key=start_key):
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            layer_times[start_key] = time.perf_counter()
+
+                        def _post_hook(mod, inp, out, layer_type=layer_type, start_key=start_key):
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            end = time.perf_counter()
+                            start = layer_times.get(start_key, end)
+                            layer_times.setdefault(layer_type, 0.0)
+                            layer_times[layer_type] += (end - start)
+
+                        hooks.append(layer.register_forward_pre_hook(_pre_hook))
+                        hooks.append(layer.register_forward_hook(_post_hook))
+
+                    try:
+                        run_fn()
+                    finally:
+                        for h in hooks:
+                            h.remove()
+                    return layer_times
+
+                def _baseline_step():
+                    _ = model.generate(
+                        input_ids=input_ids,
+                        max_new_tokens=1,
+                        do_sample=False,
+                        use_cache=True,
+                    )
+
+                def _verify_step():
+                    _ = model._verify_candidates_batched(prefix_len, cart, pkv)
+
+                t_base = _time_layers(_baseline_step)
+                t_ver = _time_layers(_verify_step)
+
+                print(f"  - layer timing baseline: attn={t_base.get('attn',0.0):.6f}s conv={t_base.get('conv',0.0):.6f}s")
+                print(f"  - layer timing verify:   attn={t_ver.get('attn',0.0):.6f}s conv={t_ver.get('conv',0.0):.6f}s")
+            except Exception as e:
+                print(f"  - layer timing failed: {type(e).__name__}: {e}")
     except Exception as e:
         print(f"  - medusa generate compare failed: {type(e).__name__}: {e}")
 
