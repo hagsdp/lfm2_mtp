@@ -54,7 +54,7 @@ from medusa.model.medusa_model_new import MedusaLfm2Model
 # ============================================================================
 # Dataset configuration
 DATASET_NAME = "HuggingFaceH4/ultrachat_200k"
-DATASET_TRAIN_SIZE = 60000 # was 18000
+DATASET_TRAIN_SIZE = 100000 # was 18000
 DATASET_VAL_SIZE = 256
 EVAL_PROMPT_SIZE = 32
 EVAL_PROMPT_SEED = 42
@@ -158,6 +158,23 @@ class TrainingArguments(transformers.TrainingArguments):
     posterior_alpha: float = field(default=0.3)
 
     medusa_choices_preset: str = field(default="lite")  # lite/standard
+    # mlflow logging
+    enable_mlflow: bool = field(
+        default=False,
+        metadata={"help": "Enable MLflow logging of params and metrics."},
+    )
+    mlflow_experiment: str = field(
+        default="lfm2-medusa",
+        metadata={"help": "MLflow experiment name."},
+    )
+    mlflow_run_name: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional MLflow run name."},
+    )
+    mlflow_tracking_uri: Optional[str] = field(
+        default=None,
+        metadata={"help": "Optional MLflow tracking URI. If unset, MLflow default is used."},
+    )
     # Note: We will force logging_steps in main() to avoid config ambiguity
 
 # -------------------------
@@ -401,8 +418,11 @@ class MedusaTrainer(Trainer):
         should_log = (self.state.global_step % self.args.logging_steps == 0)
         
         logs = {}
+        total_top1_correct = 0
+        total_top1_tokens = 0
         if should_log:
              with torch.no_grad():
+                logs["step"] = int(self.state.global_step)
                 assistant_tokens = int(labels.ne(IGNORE_TOKEN_ID).sum().item())
                 total_tokens = int(attention_mask.sum().item()) if attention_mask is not None else int(labels.numel())
                 logs["assistant_tokens"] = assistant_tokens
@@ -441,13 +461,18 @@ class MedusaTrainer(Trainer):
                         flat_labels = labels_i[m]
                         flat_logits = logits_i[m]
                         pred1 = flat_logits.argmax(dim=-1)
-                        logs[f"medusa{i}_top1"] = (pred1 == flat_labels).float().mean().item()
+                        correct = (pred1 == flat_labels).sum().item()
+                        logs[f"medusa{i}_top1"] = correct / tokens_i
+                        total_top1_correct += correct
+                        total_top1_tokens += tokens_i
 
         denom = max(int(head_token_total), 1)
         total_loss = total_loss_sum / denom
 
         if should_log:
             logs["head_tokens_total"] = denom
+            if total_top1_tokens > 0:
+                logs["medusa_top1"] = total_top1_correct / total_top1_tokens
             
             # Base model sanity check (optional)
             with torch.no_grad():
@@ -461,6 +486,72 @@ class MedusaTrainer(Trainer):
             self.log(logs)
 
         return (total_loss, medusa_logits) if return_outputs else total_loss
+
+
+class MLflowLoggingCallback(TrainerCallback):
+    def __init__(self, training_args: TrainingArguments, run_cfg: Dict[str, Any]):
+        self.training_args = training_args
+        self.run_cfg = run_cfg
+        self._active = False
+
+    def _start_run(self):
+        if self._active:
+            return
+        if self.training_args.mlflow_tracking_uri:
+            mlflow.set_tracking_uri(self.training_args.mlflow_tracking_uri)
+        mlflow.set_experiment(self.training_args.mlflow_experiment)
+        mlflow.start_run(run_name=self.training_args.mlflow_run_name)
+        self._active = True
+
+        # Params (flattened)
+        params = {}
+        params.update({f"model.{k}": v for k, v in self.run_cfg["model_args"].items()})
+        params.update({f"data.{k}": v for k, v in self.run_cfg["data_args"].items()})
+        params.update({f"train.{k}": v for k, v in self.run_cfg["training_args"].items()})
+        params.update({f"const.{k}": v for k, v in self.run_cfg["constants"].items()})
+
+        # Avoid huge params
+        for k, v in list(params.items()):
+            if isinstance(v, (list, dict)) and len(str(v)) > 512:
+                params[k] = str(v)[:512] + "..."
+        mlflow.log_params(params)
+
+        # Tags
+        try:
+            import subprocess
+            git_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=ROOT,
+            ).decode().strip()
+            mlflow.set_tag("git_sha", git_sha)
+        except Exception:
+            pass
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        if not self.training_args.enable_mlflow:
+            return
+        self._start_run()
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if not self.training_args.enable_mlflow:
+            return
+        if not self._active:
+            self._start_run()
+        if logs:
+            mlflow.log_metrics(logs, step=int(state.global_step))
+
+    def on_evaluate(self, args, state, control, metrics=None, **kwargs):
+        if not self.training_args.enable_mlflow:
+            return
+        if not self._active:
+            self._start_run()
+        if metrics:
+            mlflow.log_metrics(metrics, step=int(state.global_step))
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if self._active:
+            mlflow.end_run()
+            self._active = False
 
 # ============================================================================
 # HELPER: Get Medusa choices (future: load from config)
@@ -589,6 +680,8 @@ def main():
         train_dataset=train_ds,
         eval_dataset=eval_ds,
     )
+    if training_args.enable_mlflow:
+        trainer.add_callback(MLflowLoggingCallback(training_args, run_cfg))
 
     # Build eval prompts
     print(">>> Building Evaluation Prompts", flush=True)

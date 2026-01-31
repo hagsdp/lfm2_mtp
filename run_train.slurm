@@ -24,12 +24,12 @@ srun python3 scripts/train_medusa_lfm2_heads.py \
   --gradient_accumulation_steps 16 \
   --learning_rate 1e-3 \
   --num_train_epochs 1 \
-  --logging_steps 10 \
+  --logging_steps 20 \
   --save_steps 500 \
   --model_max_length 2048 \
   --medusa_num_heads 3 \
   --medusa_num_layers 6 \
-  --medusa_mlp_ratio 3 \
+  --medusa_mlp_ratio 4 \
   --posterior_threshold 0.09 \
   --posterior_alpha 0.3 \
   --medusa_choices_preset 3heads \
