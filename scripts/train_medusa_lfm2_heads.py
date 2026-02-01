@@ -158,6 +158,10 @@ class TrainingArguments(transformers.TrainingArguments):
     posterior_alpha: float = field(default=0.3)
 
     medusa_choices_preset: str = field(default="lite")  # lite/standard
+    medusa_loss_decay: float = field(
+        default=0.8,
+        metadata={"help": "Per-head loss weight decay lambda_k = medusa_loss_decay^k."},
+    )
     # mlflow logging
     enable_mlflow: bool = field(
         default=False,
@@ -412,6 +416,7 @@ class MedusaTrainer(Trainer):
         loss_fct_sum = torch.nn.CrossEntropyLoss(ignore_index=IGNORE_TOKEN_ID, reduction="sum")
         total_loss_sum = medusa_logits.new_zeros(())
         head_token_total = 0
+        head_weight_total = 0.0
 
         # --- LOG FLOOD FIX ---
         # Only compute detailed logging stats if we are on a logging step.
@@ -449,13 +454,17 @@ class MedusaTrainer(Trainer):
             
             head_token_total += tokens_i
 
-            # Standard Loss Calculation
-            loss_i_sum = loss_fct_sum(logits_i.float().reshape(-1, V), labels_i.reshape(-1))
-            total_loss_sum = total_loss_sum + loss_i_sum
+            # Standard Loss Calculation (weighted per head)
+            # Avoid fp32 materialization to reduce peak memory.
+            loss_i_sum = loss_fct_sum(logits_i.reshape(-1, V), labels_i.reshape(-1))
+            head_weight = float(self.args.medusa_loss_decay) ** i
+            total_loss_sum = total_loss_sum + (loss_i_sum * head_weight)
+            head_weight_total += head_weight * max(tokens_i, 0)
 
             # Only add detail logs if needed
             if should_log:
                 logs[f"medusa{i}_loss"] = float((loss_i_sum / max(tokens_i, 1)).detach().cpu())
+                logs[f"medusa{i}_weight"] = float(head_weight)
                 with torch.no_grad():
                     if tokens_i > 0:
                         flat_labels = labels_i[m]
@@ -467,7 +476,10 @@ class MedusaTrainer(Trainer):
                         total_top1_tokens += tokens_i
 
         denom = max(int(head_token_total), 1)
-        total_loss = total_loss_sum / denom
+        if head_weight_total > 0:
+            total_loss = total_loss_sum / head_weight_total
+        else:
+            total_loss = total_loss_sum / denom
 
         if should_log:
             logs["head_tokens_total"] = denom
