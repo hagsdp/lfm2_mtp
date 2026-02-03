@@ -110,6 +110,57 @@ def _print_cache_summary(pkv: Any, tag: str, max_layers: int = 4) -> None:
             _print_tensor(f"conv_cache[{i}]", conv_cache[i])
 
 
+def _reset_conv_patch_timing(model: Any) -> None:
+    """Reset timing counters populated by patch_lfm2_conv_chunk()."""
+    layers = list(getattr(getattr(model, "model", None), "layers", []))
+    for layer in layers:
+        conv = getattr(layer, "conv", None)
+        if conv is None:
+            continue
+        if hasattr(conv, "_conv_patch_timing"):
+            conv._conv_patch_timing = {
+                "calls": 0,
+                "t_total": 0.0,
+                "t_apply_mask": 0.0,
+                "t_in_proj": 0.0,
+                "t_single_token": 0.0,
+                "t_chunk_equiv": 0.0,
+                "t_store_steps": 0.0,
+                "t_prefill_conv": 0.0,
+            }
+
+
+def _print_conv_patch_timing(model: Any, label: str) -> None:
+    """Print aggregate timing counters from patched LFM2 conv layers."""
+    totals = {
+        "calls": 0.0,
+        "t_total": 0.0,
+        "t_apply_mask": 0.0,
+        "t_in_proj": 0.0,
+        "t_single_token": 0.0,
+        "t_chunk_equiv": 0.0,
+        "t_store_steps": 0.0,
+        "t_prefill_conv": 0.0,
+    }
+    layers = list(getattr(getattr(model, "model", None), "layers", []))
+    for layer in layers:
+        conv = getattr(layer, "conv", None)
+        d = getattr(conv, "_conv_patch_timing", None) if conv is not None else None
+        if not isinstance(d, dict):
+            continue
+        for k in totals:
+            totals[k] += float(d.get(k, 0.0))
+    if totals["calls"] <= 0:
+        return
+    print(
+        f"  - {label} conv patch timing (s): total={totals['t_total']:.4f} "
+        f"apply_mask={totals['t_apply_mask']:.4f} in_proj={totals['t_in_proj']:.4f} "
+        f"single_token={totals['t_single_token']:.4f} chunk_equiv={totals['t_chunk_equiv']:.4f} "
+        f"store_steps={totals['t_store_steps']:.4f} prefill_conv={totals['t_prefill_conv']:.4f} "
+        f"calls={int(totals['calls'])}"
+    )
+
+
 def _validate_medusa_choices(medusa_choices: List[List[int]], num_heads: int, topk: int) -> None:
     if not medusa_choices:
         raise ValueError("medusa_choices must be non-empty.")
@@ -443,15 +494,35 @@ def patch_lfm2_conv_chunk(model) -> None:
         return
 
     def _patched_slow_forward(self, hidden_states=None, past_key_values=None, cache_position=None, attention_mask=None, **kwargs):
+        t_total0 = time.perf_counter()
+        d = getattr(self, "_conv_patch_timing", None)
+        if not isinstance(d, dict):
+            d = {
+                "calls": 0,
+                "t_total": 0.0,
+                "t_apply_mask": 0.0,
+                "t_in_proj": 0.0,
+                "t_single_token": 0.0,
+                "t_chunk_equiv": 0.0,
+                "t_store_steps": 0.0,
+                "t_prefill_conv": 0.0,
+            }
+            self._conv_patch_timing = d
+
         x = hidden_states
         seqlen = x.shape[1]
+        t0 = time.perf_counter()
         x = apply_mask_to_padding_states(x, attention_mask)
+        d["t_apply_mask"] += float(time.perf_counter() - t0)
+        t0 = time.perf_counter()
         BCx = self.in_proj(x).transpose(-1, -2)
+        d["t_in_proj"] += float(time.perf_counter() - t0)
         B, C, x = BCx.chunk(3, dim=-2)
         Bx = B * x  # [B,H,T]
 
         if past_key_values is not None and cache_position is not None and cache_position[0] > 0:
             if seqlen == 1:
+                t1 = time.perf_counter()
                 conv_state = past_key_values.conv_cache[self.layer_idx]
                 cache_position_ = cache_position.clamp(0, self.L_cache - 1)
                 conv_state = conv_state.roll(shifts=-1, dims=-1)
@@ -461,6 +532,7 @@ def patch_lfm2_conv_chunk(model) -> None:
                 if self.bias:
                     conv_out += self.conv.bias
                 conv_out = conv_out.unsqueeze(-1)
+                d["t_single_token"] += float(time.perf_counter() - t1)
             else:
                 conv_state = past_key_values.conv_cache[self.layer_idx]
                 conv_state_orig = conv_state.clone()
@@ -469,6 +541,7 @@ def patch_lfm2_conv_chunk(model) -> None:
                     # Expected shape: [B,T,H,L] -> [B,H,L]
                     conv_state = conv_state[:, -1]
                 bias = self.conv.bias if self.bias else None
+                t1 = time.perf_counter()
                 y_chunk, new_state = _chunk_conv_equivalent(
                     conv_state.to(device=Bx.device, dtype=Bx.dtype),
                     Bx.transpose(1, 2),
@@ -479,18 +552,22 @@ def patch_lfm2_conv_chunk(model) -> None:
                     new_state.to(device=conv_state.device, dtype=conv_state.dtype)
                 )
                 conv_out = y_chunk.permute(0, 2, 1).contiguous()  # [B,H,T]
+                d["t_chunk_equiv"] += float(time.perf_counter() - t1)
 
                 # Store per-step conv cache states for single-pass selection.
-                try:
-                    window = torch.cat([conv_state_orig.to(device=Bx.device, dtype=Bx.dtype), Bx], dim=-1)  # [B,H,L+T]
-                    windows = window.unfold(dimension=2, size=self.L_cache, step=1)
-                    cache_steps = windows[:, :, 1 : seqlen + 1, :].permute(0, 2, 1, 3).contiguous()  # [B,T,H,L]
-                    if not hasattr(past_key_values, "_conv_cache_steps") or past_key_values._conv_cache_steps is None:
-                        past_key_values._conv_cache_steps = [None] * int(self._lfm2_num_layers)
-                    past_key_values._conv_cache_steps[self.layer_idx] = cache_steps
-                    past_key_values._conv_cache_steps_len = int(seqlen)
-                except Exception:
-                    pass
+                if getattr(self, "_conv_patch_store_steps", True):
+                    try:
+                        t2 = time.perf_counter()
+                        window = torch.cat([conv_state_orig.to(device=Bx.device, dtype=Bx.dtype), Bx], dim=-1)  # [B,H,L+T]
+                        windows = window.unfold(dimension=2, size=self.L_cache, step=1)
+                        cache_steps = windows[:, :, 1 : seqlen + 1, :].permute(0, 2, 1, 3).contiguous()  # [B,T,H,L]
+                        if not hasattr(past_key_values, "_conv_cache_steps") or past_key_values._conv_cache_steps is None:
+                            past_key_values._conv_cache_steps = [None] * int(self._lfm2_num_layers)
+                        past_key_values._conv_cache_steps[self.layer_idx] = cache_steps
+                        past_key_values._conv_cache_steps_len = int(seqlen)
+                        d["t_store_steps"] += float(time.perf_counter() - t2)
+                    except Exception:
+                        pass
         else:
             if past_key_values is not None:
                 if Bx.shape[-1] >= self.L_cache:
@@ -498,11 +575,15 @@ def patch_lfm2_conv_chunk(model) -> None:
                 else:
                     conv_state = nn.functional.pad(Bx, (self.L_cache - Bx.shape[-1], 0))
                 past_key_values.conv_cache[self.layer_idx].copy_(conv_state)
+            t1 = time.perf_counter()
             conv_out = self.conv(Bx)[..., :seqlen]
+            d["t_prefill_conv"] += float(time.perf_counter() - t1)
 
         y = C * conv_out
         y = y.transpose(-1, -2).contiguous()
         y = self.out_proj(y)
+        d["calls"] += 1
+        d["t_total"] += float(time.perf_counter() - t_total0)
         return y
 
     layers = list(getattr(model.model, "layers", []))
@@ -511,10 +592,22 @@ def patch_lfm2_conv_chunk(model) -> None:
             conv = layer.conv
             conv.layer_idx = layer_idx
             conv._lfm2_num_layers = len(layers)
+            conv._conv_patch_timing = {
+                "calls": 0,
+                "t_total": 0.0,
+                "t_apply_mask": 0.0,
+                "t_in_proj": 0.0,
+                "t_single_token": 0.0,
+                "t_chunk_equiv": 0.0,
+                "t_store_steps": 0.0,
+                "t_prefill_conv": 0.0,
+            }
+            conv._conv_patch_store_steps = bool(getattr(model, "_conv_patch_store_steps", True))
             conv.slow_forward = _patched_slow_forward.__get__(conv, conv.__class__)
             conv.forward = conv.slow_forward
 
-    print("[patch_lfm2_conv_chunk] Patched LFM2 conv to chunk-equivalent FIR for seqlen>1.")
+    steps_mode = "on" if bool(getattr(model, "_conv_patch_store_steps", True)) else "off"
+    print(f"[patch_lfm2_conv_chunk] Patched LFM2 conv to chunk-equivalent FIR for seqlen>1 (store_steps={steps_mode}).")
 
 
 def generate_candidates(
@@ -1338,6 +1431,10 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         replay_mode: str = "chunk",
         single_pass_cache: bool = True,
         debug_diffs: bool = False,
+        gate_enable: bool = False,
+        gate_top1: float = 0.0,
+        gate_entropy: float = 1e9,
+        gate_skip_medusa: bool = False,
     ) -> torch.Tensor:
         """
         Medusa generation with configurable verification and replay.
@@ -1366,6 +1463,11 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
         _validate_medusa_choices(medusa_choices, num_heads=self.medusa_num_heads, topk=TOPK)
 
         buffers = generate_medusa_buffers(medusa_choices, device=device)
+        depth1_choices = [c for c in medusa_choices if len(c) == 1]
+        buffers_depth1 = None
+        if depth1_choices:
+            _validate_medusa_choices(depth1_choices, num_heads=self.medusa_num_heads, topk=TOPK)
+            buffers_depth1 = generate_medusa_buffers(depth1_choices, device=device)
         t0_prefill = time.perf_counter()
         medusa_logits, logits, pkv = self._prefill(input_ids)
         t1_prefill = time.perf_counter()
@@ -1385,6 +1487,9 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
                 "accepted_lengths": [],
                 "candidates_X": [],
                 "candidates_L": [],
+                "gate_used_depth1": [],
+                "gate_avg_top1": [],
+                "gate_avg_entropy": [],
                 "t_verify_s": 0.0,
                 "t_replay_s": 0.0,
                 "t_prefill_s": float(t1_prefill - t0_prefill),
@@ -1405,11 +1510,68 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
             prefix_len = int(input_ids.shape[1])
 
             t0_draft = time.perf_counter()
+            use_depth1 = False
+            skip_medusa = False
+            avg_top1 = None
+            avg_entropy = None
+            if gate_enable:
+                # medusa_logits: [H,1,1,V] or [1,H,1,V]
+                ml = medusa_logits
+                if ml.dim() == 4 and ml.shape[0] != self.medusa_num_heads:
+                    # assume [B,H,T,V]
+                    ml = ml.permute(1, 0, 2, 3).contiguous()
+                if ml.dim() == 4 and ml.shape[0] == self.medusa_num_heads:
+                    head_logits = ml[:, 0, 0, :]  # [H, V]
+                    probs = torch.softmax(head_logits.float(), dim=-1)
+                    top1 = probs.max(dim=-1).values
+                    entropy = -(probs * (probs.clamp_min(1e-12).log())).sum(dim=-1)
+                    avg_top1 = float(top1.mean().item())
+                    avg_entropy = float(entropy.mean().item())
+                    if (avg_top1 < gate_top1) or (avg_entropy > gate_entropy):
+                        if gate_skip_medusa:
+                            skip_medusa = True
+                        else:
+                            use_depth1 = True if buffers_depth1 is not None else False
+
+            if skip_medusa:
+                tok = base_next.view(1, 1)
+                input_ids = torch.cat([input_ids, tok], dim=-1)
+                prefix_len = int(input_ids.shape[1])
+                # advance cache/logits with one greedy token
+                attn_mask = torch.ones((1, prefix_len), dtype=torch.long, device=device)
+                pos = torch.tensor([[prefix_len - 1]], device=device, dtype=torch.long)
+                medusa_logits_step, outputs_step, logits_step = self(
+                    input_ids=tok,
+                    attention_mask=attn_mask,
+                    past_key_values=pkv,
+                    position_ids=pos,
+                    cache_position=pos.view(-1),
+                    use_cache=True,
+                    medusa_forward=True,
+                    return_dict=True,
+                )
+                pkv = outputs_step.past_key_values
+                logits = logits_step[:, -1:, :].contiguous()
+                medusa_logits = medusa_logits_step[:, :, -1:, :].contiguous()
+                if stats is not None:
+                    stats["steps"] = int(steps)
+                    stats["accepted_lengths"].append(1)
+                    stats["candidates_X"].append(0)
+                    stats["candidates_L"].append(0)
+                    stats["gate_used_depth1"].append(int(1))
+                    stats["gate_avg_top1"].append(avg_top1)
+                    stats["gate_avg_entropy"].append(avg_entropy)
+                if debug:
+                    print(f"[gate] skip medusa at step {steps} (avg_top1={avg_top1:.4f}, avg_entropy={avg_entropy:.4f})")
+                continue
+
+            buffers_used = buffers_depth1 if use_depth1 and buffers_depth1 is not None else buffers
+
             candidates, tree_candidates = generate_candidates(
                 medusa_logits=medusa_logits,
                 logits=logits,
-                tree_indices=buffers["tree_indices"],
-                retrieve_indices=buffers["retrieve_indices"],
+                tree_indices=buffers_used["tree_indices"],
+                retrieve_indices=buffers_used["retrieve_indices"],
                 temperature=temperature,
                 posterior_threshold=posterior_threshold,
                 posterior_alpha=posterior_alpha,
@@ -1420,6 +1582,9 @@ class MedusaLfm2Model(Lfm2ForCausalLM):
             t1_draft = time.perf_counter()
             if stats is not None:
                 stats["t_draft_s"] += float(t1_draft - t0_draft)
+                stats["gate_used_depth1"].append(int(1 if use_depth1 else 0))
+                stats["gate_avg_top1"].append(avg_top1)
+                stats["gate_avg_entropy"].append(avg_entropy)
             X, L = candidates.shape
             if debug:
                 print(f"[debug] candidates: X={X} L={L}")
@@ -1816,6 +1981,7 @@ def check_verify_compare(model, tokenizer, prompt, device):
     # Medusa generate comparison (slow vs batched verify) for longer output
     try:
         gen_len = 64
+        _reset_conv_patch_timing(model)
         t0s = time.perf_counter()
         out_s, stats_s = model.medusa_generate(
             input_ids=input_ids,
@@ -1826,8 +1992,14 @@ def check_verify_compare(model, tokenizer, prompt, device):
             cache_strategy="replay",
             single_pass_cache=False,
             return_stats=True,
+            gate_enable=getattr(model, "_gate_enable", False),
+            gate_top1=getattr(model, "_gate_top1", 0.0),
+            gate_entropy=getattr(model, "_gate_entropy", 1e9),
+            gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
         )
         t1s = time.perf_counter()
+        _print_conv_patch_timing(model, label="medusa slow")
+        _reset_conv_patch_timing(model)
         t0b = time.perf_counter()
         out_b, stats_b = model.medusa_generate(
             input_ids=input_ids,
@@ -1838,8 +2010,13 @@ def check_verify_compare(model, tokenizer, prompt, device):
             cache_strategy="replay",
             single_pass_cache=False,
             return_stats=True,
+            gate_enable=getattr(model, "_gate_enable", False),
+            gate_top1=getattr(model, "_gate_top1", 0.0),
+            gate_entropy=getattr(model, "_gate_entropy", 1e9),
+            gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
         )
         t1b = time.perf_counter()
+        _print_conv_patch_timing(model, label="medusa batch")
         txt_s = tokenizer.decode(out_s[0, input_ids.shape[1] :], skip_special_tokens=True)
         txt_b = tokenizer.decode(out_b[0, input_ids.shape[1] :], skip_special_tokens=True)
         toks_s = int(out_s.shape[1] - input_ids.shape[1])
@@ -1864,6 +2041,21 @@ def check_verify_compare(model, tokenizer, prompt, device):
             )
             if stats_s.get("accepted_lengths") is not None:
                 print(f"  - medusa slow accepted_lengths: {stats_s.get('accepted_lengths')}")
+            if stats_s.get("gate_used_depth1") is not None:
+                used = [int(x) for x in stats_s.get("gate_used_depth1") if x is not None]
+                if len(used) > 0:
+                    frac = 100.0 * sum(used) / max(len(used), 1)
+                    print(f"  - medusa slow gate depth1 ratio: {frac:.1f}% ({sum(used)}/{len(used)})")
+                avg_top1 = stats_s.get("gate_avg_top1")
+                avg_entropy = stats_s.get("gate_avg_entropy")
+                if isinstance(avg_top1, list) and len(avg_top1) > 0:
+                    vals = [v for v in avg_top1 if v is not None]
+                    if vals:
+                        print(f"  - medusa slow gate avg top1: {sum(vals)/len(vals):.4f}")
+                if isinstance(avg_entropy, list) and len(avg_entropy) > 0:
+                    vals = [v for v in avg_entropy if v is not None]
+                    if vals:
+                        print(f"  - medusa slow gate avg entropy: {sum(vals)/len(vals):.4f}")
         if stats_b is not None:
             print(
                 f"  - medusa batch tokens: {stats_b.get('accepted_total', None)} "
@@ -1876,8 +2068,24 @@ def check_verify_compare(model, tokenizer, prompt, device):
             )
             if stats_b.get("accepted_lengths") is not None:
                 print(f"  - medusa batch accepted_lengths: {stats_b.get('accepted_lengths')}")
+            if stats_b.get("gate_used_depth1") is not None:
+                used = [int(x) for x in stats_b.get("gate_used_depth1") if x is not None]
+                if len(used) > 0:
+                    frac = 100.0 * sum(used) / max(len(used), 1)
+                    print(f"  - medusa batch gate depth1 ratio: {frac:.1f}% ({sum(used)}/{len(used)})")
+                avg_top1 = stats_b.get("gate_avg_top1")
+                avg_entropy = stats_b.get("gate_avg_entropy")
+                if isinstance(avg_top1, list) and len(avg_top1) > 0:
+                    vals = [v for v in avg_top1 if v is not None]
+                    if vals:
+                        print(f"  - medusa batch gate avg top1: {sum(vals)/len(vals):.4f}")
+                if isinstance(avg_entropy, list) and len(avg_entropy) > 0:
+                    vals = [v for v in avg_entropy if v is not None]
+                    if vals:
+                        print(f"  - medusa batch gate avg entropy: {sum(vals)/len(vals):.4f}")
 
         # Single-pass cache (no replay): probe_branch_cache + select best row
+        _reset_conv_patch_timing(model)
         t0p = time.perf_counter()
         out_p, stats_p = model.medusa_generate(
             input_ids=input_ids,
@@ -1888,6 +2096,10 @@ def check_verify_compare(model, tokenizer, prompt, device):
             cache_strategy="probe_branch_cache",
             single_pass_cache=True,
             return_stats=True,
+            gate_enable=getattr(model, "_gate_enable", False),
+            gate_top1=getattr(model, "_gate_top1", 0.0),
+            gate_entropy=getattr(model, "_gate_entropy", 1e9),
+            gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
         )
         t1p = time.perf_counter()
         txt_p = tokenizer.decode(out_p[0, input_ids.shape[1] :], skip_special_tokens=True)
@@ -1896,6 +2108,7 @@ def check_verify_compare(model, tokenizer, prompt, device):
         if t1p > t0p:
             print(f"  - medusa single-pass tokens/s: {toks_p / (t1p - t0p):.2f}")
         print(f"  - medusa single-pass text: {txt_p!r}")
+        _print_conv_patch_timing(model, label="medusa single-pass")
         if stats_p is not None:
             print(
                 f"  - medusa single-pass tokens: {stats_p.get('accepted_total', None)} "
@@ -1908,6 +2121,52 @@ def check_verify_compare(model, tokenizer, prompt, device):
             )
             if stats_p.get("accepted_lengths") is not None:
                 print(f"  - medusa single-pass accepted_lengths: {stats_p.get('accepted_lengths')}")
+            if stats_p.get("gate_used_depth1") is not None:
+                used = [int(x) for x in stats_p.get("gate_used_depth1") if x is not None]
+                if len(used) > 0:
+                    frac = 100.0 * sum(used) / max(len(used), 1)
+                    print(f"  - medusa single-pass gate depth1 ratio: {frac:.1f}% ({sum(used)}/{len(used)})")
+                avg_top1 = stats_p.get("gate_avg_top1")
+                avg_entropy = stats_p.get("gate_avg_entropy")
+                if isinstance(avg_top1, list) and len(avg_top1) > 0:
+                    vals = [v for v in avg_top1 if v is not None]
+                    if vals:
+                        print(f"  - medusa single-pass gate avg top1: {sum(vals)/len(vals):.4f}")
+                if isinstance(avg_entropy, list) and len(avg_entropy) > 0:
+                    vals = [v for v in avg_entropy if v is not None]
+                    if vals:
+                        print(f"  - medusa single-pass gate avg entropy: {sum(vals)/len(vals):.4f}")
+
+        # Optional comparison: same single-pass run with gate disabled
+        if getattr(model, "_gate_compare", False) and getattr(model, "_gate_enable", False):
+            try:
+                t0g = time.perf_counter()
+                out_g0, stats_g0 = model.medusa_generate(
+                    input_ids=input_ids,
+                    medusa_choices=choices,
+                    temperature=0.0,
+                    max_new_tokens=gen_len,
+                    verify_mode="batched",
+                    cache_strategy="probe_branch_cache",
+                    single_pass_cache=True,
+                    return_stats=True,
+                    gate_enable=False,
+                    gate_top1=0.0,
+                    gate_entropy=1e9,
+                    gate_skip_medusa=False,
+                )
+                t1g = time.perf_counter()
+                toks_g0 = int(out_g0.shape[1] - input_ids.shape[1])
+                print("  - gate compare (single-pass): no-gate")
+                print(f"    time (s): {t1g - t0g:.4f}")
+                if t1g > t0g:
+                    print(f"    tokens/s: {toks_g0 / (t1g - t0g):.2f}")
+                if stats_g0 is not None:
+                    print(
+                        f"    steps: {stats_g0.get('steps')} avg_accept_len: {stats_g0.get('avg_accept_len')}"
+                    )
+            except Exception as e:
+                print(f"  - gate compare failed: {type(e).__name__}: {e}")
             # Per-layer timing breakdown (baseline vs verify)
             try:
                 def _time_layers(run_fn):
@@ -3162,6 +3421,10 @@ def check_medusa_single_pass(model, tokenizer, prompt, device):
         verify_mode="batched",
         replay_mode="chunk",
         single_pass_cache=True,
+        gate_enable=getattr(model, "_gate_enable", False),
+        gate_top1=getattr(model, "_gate_top1", 0.0),
+        gate_entropy=getattr(model, "_gate_entropy", 1e9),
+        gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
     )
     t1 = time.perf_counter()
     dt = float(t1 - t0)
@@ -3188,6 +3451,10 @@ def check_medusa_single_pass(model, tokenizer, prompt, device):
         verify_mode="slow",
         replay_mode="chunk",
         single_pass_cache=True,
+        gate_enable=getattr(model, "_gate_enable", False),
+        gate_top1=getattr(model, "_gate_top1", 0.0),
+        gate_entropy=getattr(model, "_gate_entropy", 1e9),
+        gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
     )
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -3238,6 +3505,10 @@ def check_medusa_single_pass(model, tokenizer, prompt, device):
         verify_mode="slow",
         replay_mode="chunk",
         single_pass_cache=False,
+        gate_enable=getattr(model, "_gate_enable", False),
+        gate_top1=getattr(model, "_gate_top1", 0.0),
+        gate_entropy=getattr(model, "_gate_entropy", 1e9),
+        gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
     )
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.cuda.synchronize()
@@ -3270,6 +3541,23 @@ def _format_stats(tag: str, stats: Dict[str, Any] | None, prompt_len: int, out_i
         print(f"  - avg batched cache (MB): {stats.get('avg_cache_batched_mb'):.3f}")
     if stats.get("avg_cache_best_row_mb") is not None:
         print(f"  - avg best-row cache (MB): {stats.get('avg_cache_best_row_mb'):.3f}")
+    if stats.get("accepted_lengths") is not None:
+        print(f"  - accepted_lengths: {stats.get('accepted_lengths')}")
+    if stats.get("gate_used_depth1") is not None:
+        used = [int(x) for x in stats.get("gate_used_depth1") if x is not None]
+        if len(used) > 0:
+            frac = 100.0 * sum(used) / max(len(used), 1)
+            print(f"  - gate depth1 ratio: {frac:.1f}% ({sum(used)}/{len(used)})")
+        avg_top1 = stats.get("gate_avg_top1")
+        avg_entropy = stats.get("gate_avg_entropy")
+        if isinstance(avg_top1, list) and len(avg_top1) > 0:
+            vals = [v for v in avg_top1 if v is not None]
+            if vals:
+                print(f"  - gate avg top1: {sum(vals)/len(vals):.4f}")
+        if isinstance(avg_entropy, list) and len(avg_entropy) > 0:
+            vals = [v for v in avg_entropy if v is not None]
+            if vals:
+                print(f"  - gate avg entropy: {sum(vals)/len(vals):.4f}")
 
 # -------------------------
 # Step-by-step checks
@@ -3382,6 +3670,10 @@ def check_generate(model: MedusaLfm2Model, tokenizer: AutoTokenizer, prompt: str
         temperature=0.0,
         max_new_tokens=20,
         debug=True,
+        gate_enable=getattr(model, "_gate_enable", False),
+        gate_top1=getattr(model, "_gate_top1", 0.0),
+        gate_entropy=getattr(model, "_gate_entropy", 1e9),
+        gate_skip_medusa=getattr(model, "_gate_skip_medusa", False),
     )
     gen = out_ids[0, inputs["input_ids"].shape[1] :]
     print("generated:", tokenizer.decode(gen, skip_special_tokens=True))
@@ -3451,7 +3743,7 @@ def main():
     parser.add_argument(
         "--medusa_head_path",
         type=str,
-        default="checkpoints/lfm2_medusa_heads/3369/medusa_head.safetensors",
+        default="checkpoints/lfm2_medusa_heads/3389/medusa_head.safetensors",
     )
     parser.add_argument("--prompt", type=str, default="Write a short poem about silicon chips.")
     parser.add_argument("--local_files_only", action="store_true", default=True)
@@ -3496,6 +3788,11 @@ def main():
         help="Patch LFM2 conv to chunk-equivalent FIR for seqlen>1 (correctness for cache-based verify).",
     )
     parser.add_argument(
+        "--no_conv_patch_store_steps",
+        action="store_true",
+        help="Disable storing per-step conv cache states in the conv patch (can speed verify, may force replay when accept_len<L).",
+    )
+    parser.add_argument(
         "--no_conv_chunk_patch",
         action="store_true",
         help="Disable conv chunk patch (debug only).",
@@ -3527,6 +3824,33 @@ def main():
         "--debug_diffs",
         action="store_true",
         help="When using batched verify, compare to slow verify at each step and print max/mean diffs.",
+    )
+    parser.add_argument(
+        "--gate_enable",
+        action="store_true",
+        help="Enable simple gating to reduce Medusa tree depth based on head confidence.",
+    )
+    parser.add_argument(
+        "--gate_top1",
+        type=float,
+        default=0.0,
+        help="Gate threshold on average head top-1 probability (use depth-1 if below).",
+    )
+    parser.add_argument(
+        "--gate_entropy",
+        type=float,
+        default=1e9,
+        help="Gate threshold on average head entropy (use depth-1 if above).",
+    )
+    parser.add_argument(
+        "--gate_skip_medusa",
+        action="store_true",
+        help="When gate fires, skip Medusa and fall back to greedy 1-token step.",
+    )
+    parser.add_argument(
+        "--gate_compare",
+        action="store_true",
+        help="When gate is enabled, also run a non-gated single-pass run for timing comparison.",
     )
     parser.add_argument(
         "--medusa_choices_preset",
@@ -3578,7 +3902,13 @@ def main():
         model.load_medusa_heads(args.medusa_head_path, strict=False)
         print(f"[medusa_head] heads={model.medusa_num_heads} layers={model.medusa_num_layers}")
     model._medusa_choices_preset = args.medusa_choices_preset
+    model._gate_enable = bool(args.gate_enable)
+    model._gate_top1 = float(args.gate_top1)
+    model._gate_entropy = float(args.gate_entropy)
+    model._gate_skip_medusa = bool(args.gate_skip_medusa)
+    model._gate_compare = bool(args.gate_compare)
     model._debug_diffs = bool(args.debug_diffs)
+    model._conv_patch_store_steps = not bool(args.no_conv_patch_store_steps)
 
     # Override prompt from UltraChat if requested
     if args.prompt_ultrachat:
