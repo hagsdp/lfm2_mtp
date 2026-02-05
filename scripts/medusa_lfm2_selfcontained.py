@@ -24,6 +24,7 @@ import os
 import json
 import time
 import inspect
+import runpy
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -123,10 +124,18 @@ def _reset_conv_patch_timing(model: Any) -> None:
                 "t_total": 0.0,
                 "t_apply_mask": 0.0,
                 "t_in_proj": 0.0,
+                "t_split_mul": 0.0,
+                "t_prepare_single": 0.0,
+                "t_prepare_chunk": 0.0,
+                "t_state_update": 0.0,
+                "t_to_cast": 0.0,
                 "t_single_token": 0.0,
                 "t_chunk_equiv": 0.0,
+                "t_cache_copy": 0.0,
+                "t_conv_out_pack": 0.0,
                 "t_store_steps": 0.0,
                 "t_prefill_conv": 0.0,
+                "t_post_proj": 0.0,
             }
 
 
@@ -137,10 +146,18 @@ def _print_conv_patch_timing(model: Any, label: str) -> None:
         "t_total": 0.0,
         "t_apply_mask": 0.0,
         "t_in_proj": 0.0,
+        "t_split_mul": 0.0,
+        "t_prepare_single": 0.0,
+        "t_prepare_chunk": 0.0,
+        "t_state_update": 0.0,
+        "t_to_cast": 0.0,
         "t_single_token": 0.0,
         "t_chunk_equiv": 0.0,
+        "t_cache_copy": 0.0,
+        "t_conv_out_pack": 0.0,
         "t_store_steps": 0.0,
         "t_prefill_conv": 0.0,
+        "t_post_proj": 0.0,
     }
     layers = list(getattr(getattr(model, "model", None), "layers", []))
     for layer in layers:
@@ -152,11 +169,33 @@ def _print_conv_patch_timing(model: Any, label: str) -> None:
             totals[k] += float(d.get(k, 0.0))
     if totals["calls"] <= 0:
         return
+    explained = (
+        totals["t_apply_mask"]
+        + totals["t_in_proj"]
+        + totals["t_split_mul"]
+        + totals["t_prepare_single"]
+        + totals["t_prepare_chunk"]
+        + totals["t_state_update"]
+        + totals["t_to_cast"]
+        + totals["t_single_token"]
+        + totals["t_chunk_equiv"]
+        + totals["t_cache_copy"]
+        + totals["t_conv_out_pack"]
+        + totals["t_store_steps"]
+        + totals["t_prefill_conv"]
+        + totals["t_post_proj"]
+    )
+    other = max(0.0, totals["t_total"] - explained)
     print(
         f"  - {label} conv patch timing (s): total={totals['t_total']:.4f} "
         f"apply_mask={totals['t_apply_mask']:.4f} in_proj={totals['t_in_proj']:.4f} "
-        f"single_token={totals['t_single_token']:.4f} chunk_equiv={totals['t_chunk_equiv']:.4f} "
-        f"store_steps={totals['t_store_steps']:.4f} prefill_conv={totals['t_prefill_conv']:.4f} "
+        f"split_mul={totals['t_split_mul']:.4f} prep_single={totals['t_prepare_single']:.4f} "
+        f"prep_chunk={totals['t_prepare_chunk']:.4f} state_update={totals['t_state_update']:.4f} "
+        f"to_cast={totals['t_to_cast']:.4f} single_token={totals['t_single_token']:.4f} "
+        f"chunk_equiv={totals['t_chunk_equiv']:.4f} cache_copy={totals['t_cache_copy']:.4f} "
+        f"conv_out_pack={totals['t_conv_out_pack']:.4f} store_steps={totals['t_store_steps']:.4f} "
+        f"prefill_conv={totals['t_prefill_conv']:.4f} "
+        f"post_proj={totals['t_post_proj']:.4f} other={other:.4f} "
         f"calls={int(totals['calls'])}"
     )
 
@@ -342,6 +381,7 @@ def _streaming_conv_step(cache: torch.Tensor, x_t: torch.Tensor, weight: torch.T
     return y_t, window
 
 
+
 def _chunk_conv_equivalent(cache: torch.Tensor, x_chunk: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
     """
     Chunked FIR conv equivalent to sequential streaming updates.
@@ -367,6 +407,45 @@ def _chunk_conv_equivalent(cache: torch.Tensor, x_chunk: torch.Tensor, weight: t
     cache_new = window[:, :, -L:]
     return y, cache_new
 
+
+def _chunk_conv_equivalent_opt(cache, x_chunk, weight, bias=None):
+    """
+    Optimized variant with same interface as _chunk_conv_equivalent.
+    Returns [B,T,H] to stay drop-in compatible.
+    """
+    B, H, L = cache.shape
+    T = x_chunk.shape[1]
+    window = torch.cat([cache, x_chunk.transpose(1, 2)], dim=-1)  # [B,H,L+T]
+    windows = window.unfold(2, L, 1)                              # [B,H,T+1,L]
+    windows_t = windows[:, :, 1:T+1, :]                           # [B,H,T,L]
+    y_bht = (windows_t * weight.squeeze(1)[None, :, None, :]).sum(dim=-1)  # [B,H,T]
+    if bias is not None:
+        y_bht = y_bht + bias.view(1, -1, 1)
+    cache_new = window[:, :, -L:]
+    return y_bht.permute(0, 2, 1).contiguous(), cache_new
+
+
+def _chunk_conv_equivalent_bht(cache: torch.Tensor, bx_chunk_bht: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
+    """
+    Layout-optimized chunk FIR path.
+    Args:
+      cache:         [B,H,L]
+      bx_chunk_bht:  [B,H,T]   (same layout as Bx)
+      weight:        [H,1,L]
+    Returns:
+      y_bht:         [B,H,T]
+      cache_new:     [B,H,L]
+    """
+    B, H, L = cache.shape
+    T = bx_chunk_bht.shape[2]
+    window = torch.cat([cache, bx_chunk_bht], dim=-1)  # [B,H,L+T]
+    windows = window.unfold(2, L, 1)                   # [B,H,T+1,L]
+    windows_t = windows[:, :, 1 : T + 1, :]            # [B,H,T,L]
+    y_bht = (windows_t * weight.squeeze(1)[None, :, None, :]).sum(dim=-1)  # [B,H,T]
+    if bias is not None:
+        y_bht = y_bht + bias.view(1, -1, 1)
+    cache_new = window[:, :, -L:]
+    return y_bht, cache_new
 
 def check_conv_chunk_equivalence(
     model,
@@ -494,6 +573,16 @@ def patch_lfm2_conv_chunk(model) -> None:
         return
 
     def _patched_slow_forward(self, hidden_states=None, past_key_values=None, cache_position=None, attention_mask=None, **kwargs):
+        sync_timing = bool(getattr(self, "_conv_patch_sync_timing", False))
+        sync_device = hidden_states.device if torch.is_tensor(hidden_states) else None
+
+        def _maybe_sync():
+            if not sync_timing:
+                return
+            if sync_device is not None and str(sync_device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.synchronize(sync_device)
+
+        _maybe_sync()
         t_total0 = time.perf_counter()
         d = getattr(self, "_conv_patch_timing", None)
         if not isinstance(d, dict):
@@ -502,69 +591,174 @@ def patch_lfm2_conv_chunk(model) -> None:
                 "t_total": 0.0,
                 "t_apply_mask": 0.0,
                 "t_in_proj": 0.0,
+                "t_split_mul": 0.0,
+                "t_prepare_single": 0.0,
+                "t_prepare_chunk": 0.0,
+                "t_state_update": 0.0,
+                "t_to_cast": 0.0,
                 "t_single_token": 0.0,
                 "t_chunk_equiv": 0.0,
+                "t_cache_copy": 0.0,
+                "t_conv_out_pack": 0.0,
                 "t_store_steps": 0.0,
                 "t_prefill_conv": 0.0,
+                "t_post_proj": 0.0,
             }
             self._conv_patch_timing = d
 
         x = hidden_states
         seqlen = x.shape[1]
+        _maybe_sync()
         t0 = time.perf_counter()
         x = apply_mask_to_padding_states(x, attention_mask)
+        _maybe_sync()
         d["t_apply_mask"] += float(time.perf_counter() - t0)
+        _maybe_sync()
         t0 = time.perf_counter()
         BCx = self.in_proj(x).transpose(-1, -2)
+        _maybe_sync()
         d["t_in_proj"] += float(time.perf_counter() - t0)
+        _maybe_sync()
+        t0 = time.perf_counter()
         B, C, x = BCx.chunk(3, dim=-2)
         Bx = B * x  # [B,H,T]
+        _maybe_sync()
+        d["t_split_mul"] += float(time.perf_counter() - t0)
 
         if past_key_values is not None and cache_position is not None and cache_position[0] > 0:
             if seqlen == 1:
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state_cache = past_key_values.conv_cache[self.layer_idx]
+                cache_position_ = cache_position.clamp(0, self.L_cache - 1)
+                conv_state = conv_state_cache.roll(shifts=-1, dims=-1)
+                _maybe_sync()
+                d["t_state_update"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if Bx.device != conv_state.device or Bx.dtype != conv_state.dtype:
+                    Bx_w = Bx.to(device=conv_state.device, dtype=conv_state.dtype)
+                else:
+                    Bx_w = Bx
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state[:, :, cache_position_] = Bx_w
+                _maybe_sync()
+                d["t_prepare_single"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                w = self.conv.weight[:, 0, :]
+                _maybe_sync()
+                d["t_single_token"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if w.device != conv_state.device or w.dtype != conv_state.dtype:
+                    w = w.to(device=conv_state.device, dtype=conv_state.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_out = torch.sum(conv_state * w, dim=-1)
+                if self.bias:
+                    b = self.conv.bias
+                    _maybe_sync()
+                    t_to = time.perf_counter()
+                    if b.device != conv_out.device or b.dtype != conv_out.dtype:
+                        b = b.to(device=conv_out.device, dtype=conv_out.dtype)
+                    _maybe_sync()
+                    d["t_to_cast"] += float(time.perf_counter() - t_to)
+                    conv_out += b
+                conv_out = conv_out.unsqueeze(-1)
+                _maybe_sync()
+                d["t_single_token"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if conv_out.device != C.device or conv_out.dtype != C.dtype:
+                    conv_out = conv_out.to(device=C.device, dtype=C.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state_cache.copy_(conv_state)
+                _maybe_sync()
+                d["t_cache_copy"] += float(time.perf_counter() - t1)
+            else:
+                _maybe_sync()
                 t1 = time.perf_counter()
                 conv_state = past_key_values.conv_cache[self.layer_idx]
-                cache_position_ = cache_position.clamp(0, self.L_cache - 1)
-                conv_state = conv_state.roll(shifts=-1, dims=-1)
-                conv_state[:, :, cache_position_] = Bx.to(device=conv_state.device, dtype=conv_state.dtype)
-                past_key_values.conv_cache[self.layer_idx].copy_(conv_state)
-                conv_out = torch.sum(conv_state.to(Bx.device) * self.conv.weight[:, 0, :], dim=-1)
-                if self.bias:
-                    conv_out += self.conv.bias
-                conv_out = conv_out.unsqueeze(-1)
-                d["t_single_token"] += float(time.perf_counter() - t1)
-            else:
-                conv_state = past_key_values.conv_cache[self.layer_idx]
-                conv_state_orig = conv_state.clone()
+                store_steps = bool(getattr(self, "_conv_patch_store_steps", True))
+                conv_chunk_impl = str(getattr(self, "_conv_chunk_impl", "baseline"))
+                conv_state_orig = conv_state.clone() if store_steps else None
                 if torch.is_tensor(conv_state) and conv_state.dim() == 4:
                     # If a per-step conv cache slipped into conv_cache, take the last step.
                     # Expected shape: [B,T,H,L] -> [B,H,L]
                     conv_state = conv_state[:, -1]
+                _maybe_sync()
+                d["t_prepare_chunk"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if conv_chunk_impl == "layout_opt":
+                    bx_chunk = Bx
+                else:
+                    bx_chunk = Bx.transpose(1, 2)
+                if bx_chunk.device != conv_state.device or bx_chunk.dtype != conv_state.dtype:
+                    bx_chunk = bx_chunk.to(device=conv_state.device, dtype=conv_state.dtype)
+                weight = self.conv.weight
+                if weight.device != conv_state.device or weight.dtype != conv_state.dtype:
+                    weight = weight.to(device=conv_state.device, dtype=conv_state.dtype)
                 bias = self.conv.bias if self.bias else None
+                if bias is not None and (bias.device != conv_state.device or bias.dtype != conv_state.dtype):
+                    bias = bias.to(device=conv_state.device, dtype=conv_state.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
                 t1 = time.perf_counter()
-                y_chunk, new_state = _chunk_conv_equivalent(
-                    conv_state.to(device=Bx.device, dtype=Bx.dtype),
-                    Bx.transpose(1, 2),
-                    self.conv.weight,
-                    bias,
-                )
-                past_key_values.conv_cache[self.layer_idx].copy_(
-                    new_state.to(device=conv_state.device, dtype=conv_state.dtype)
-                )
-                conv_out = y_chunk.permute(0, 2, 1).contiguous()  # [B,H,T]
+                if conv_chunk_impl == "layout_opt":
+                    y_bht, new_state = _chunk_conv_equivalent_bht(conv_state, bx_chunk, weight, bias)
+                else:
+                    y_chunk, new_state = _chunk_conv_equivalent(conv_state, bx_chunk, weight, bias)
+                _maybe_sync()
                 d["t_chunk_equiv"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                past_key_values.conv_cache[self.layer_idx].copy_(new_state)
+                _maybe_sync()
+                d["t_cache_copy"] += float(time.perf_counter() - t1)
+                if conv_chunk_impl == "layout_opt":
+                    conv_out = y_bht
+                else:
+                    _maybe_sync()
+                    t1 = time.perf_counter()
+                    conv_out = y_chunk.permute(0, 2, 1).contiguous()  # [B,H,T]
+                    _maybe_sync()
+                    d["t_conv_out_pack"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if conv_out.device != C.device or conv_out.dtype != C.dtype:
+                    conv_out = conv_out.to(device=C.device, dtype=C.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
 
                 # Store per-step conv cache states for single-pass selection.
-                if getattr(self, "_conv_patch_store_steps", True):
+                if store_steps:
                     try:
+                        _maybe_sync()
                         t2 = time.perf_counter()
-                        window = torch.cat([conv_state_orig.to(device=Bx.device, dtype=Bx.dtype), Bx], dim=-1)  # [B,H,L+T]
+                        _maybe_sync()
+                        t_to = time.perf_counter()
+                        Bx_steps = Bx if (Bx.device == conv_state_orig.device and Bx.dtype == conv_state_orig.dtype) else Bx.to(device=conv_state_orig.device, dtype=conv_state_orig.dtype)
+                        _maybe_sync()
+                        d["t_to_cast"] += float(time.perf_counter() - t_to)
+                        window = torch.cat([conv_state_orig, Bx_steps], dim=-1)  # [B,H,L+T]
                         windows = window.unfold(dimension=2, size=self.L_cache, step=1)
                         cache_steps = windows[:, :, 1 : seqlen + 1, :].permute(0, 2, 1, 3).contiguous()  # [B,T,H,L]
                         if not hasattr(past_key_values, "_conv_cache_steps") or past_key_values._conv_cache_steps is None:
                             past_key_values._conv_cache_steps = [None] * int(self._lfm2_num_layers)
                         past_key_values._conv_cache_steps[self.layer_idx] = cache_steps
                         past_key_values._conv_cache_steps_len = int(seqlen)
+                        _maybe_sync()
                         d["t_store_steps"] += float(time.perf_counter() - t2)
                     except Exception:
                         pass
@@ -574,15 +768,26 @@ def patch_lfm2_conv_chunk(model) -> None:
                     conv_state = Bx[..., -self.L_cache :].contiguous()
                 else:
                     conv_state = nn.functional.pad(Bx, (self.L_cache - Bx.shape[-1], 0))
+                _maybe_sync()
+                t1 = time.perf_counter()
                 past_key_values.conv_cache[self.layer_idx].copy_(conv_state)
+                _maybe_sync()
+                d["t_cache_copy"] += float(time.perf_counter() - t1)
+            _maybe_sync()
             t1 = time.perf_counter()
             conv_out = self.conv(Bx)[..., :seqlen]
+            _maybe_sync()
             d["t_prefill_conv"] += float(time.perf_counter() - t1)
 
+        _maybe_sync()
+        t1 = time.perf_counter()
         y = C * conv_out
         y = y.transpose(-1, -2).contiguous()
         y = self.out_proj(y)
+        _maybe_sync()
+        d["t_post_proj"] += float(time.perf_counter() - t1)
         d["calls"] += 1
+        _maybe_sync()
         d["t_total"] += float(time.perf_counter() - t_total0)
         return y
 
@@ -597,17 +802,28 @@ def patch_lfm2_conv_chunk(model) -> None:
                 "t_total": 0.0,
                 "t_apply_mask": 0.0,
                 "t_in_proj": 0.0,
+                "t_split_mul": 0.0,
+                "t_prepare_single": 0.0,
+                "t_prepare_chunk": 0.0,
+                "t_state_update": 0.0,
+                "t_to_cast": 0.0,
                 "t_single_token": 0.0,
                 "t_chunk_equiv": 0.0,
+                "t_cache_copy": 0.0,
+                "t_conv_out_pack": 0.0,
                 "t_store_steps": 0.0,
                 "t_prefill_conv": 0.0,
+                "t_post_proj": 0.0,
             }
             conv._conv_patch_store_steps = bool(getattr(model, "_conv_patch_store_steps", True))
+            conv._conv_patch_sync_timing = bool(getattr(model, "_conv_patch_sync_timing", False))
+            conv._conv_chunk_impl = str(getattr(model, "_conv_chunk_impl", "baseline"))
             conv.slow_forward = _patched_slow_forward.__get__(conv, conv.__class__)
             conv.forward = conv.slow_forward
 
     steps_mode = "on" if bool(getattr(model, "_conv_patch_store_steps", True)) else "off"
-    print(f"[patch_lfm2_conv_chunk] Patched LFM2 conv to chunk-equivalent FIR for seqlen>1 (store_steps={steps_mode}).")
+    impl_mode = str(getattr(model, "_conv_chunk_impl", "baseline"))
+    print(f"[patch_lfm2_conv_chunk] Patched LFM2 conv to chunk-equivalent FIR for seqlen>1 (store_steps={steps_mode}, impl={impl_mode}).")
 
 
 def generate_candidates(
@@ -1897,7 +2113,10 @@ def check_verify_compare(model, tokenizer, prompt, device):
     Compare batched vs slow verification with timing and diff stats.
     """
     print("\n[CHECK] batched vs slow verification (timed)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -2232,7 +2451,10 @@ def check_verify_vs_full(model, tokenizer, prompt, device, max_candidates: int =
     for the same prompt+candidate sequences.
     """
     print("\n[CHECK] slow verify vs full forward logits")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -2289,7 +2511,10 @@ def check_verify_vs_full_layerwise(model, tokenizer, prompt, device, max_candida
     This pinpoints the first layer where divergence begins.
     """
     print("\n[CHECK] slow verify vs full forward (layerwise)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -2365,7 +2590,10 @@ def check_single_pass_vs_replay_layerwise(model, tokenizer, prompt, device, max_
     and comparing per-layer hidden states/logits.
     """
     print("\n[CHECK] single-pass cache vs replay (layerwise)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     buf = generate_medusa_buffers(choices, device=device)
 
@@ -2594,7 +2822,10 @@ def check_layer_type_logit_diffs(model, tokenizer, prompt, device):
     Uses last-position logits for each layer output.
     """
     print("\n[CHECK] layer-type logit diffs (batched vs slow, last position)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     print(f"  - choices: count={len(choices)} max_depth={max(len(c) for c in choices)} TOPK={TOPK}")
 
@@ -2797,7 +3028,10 @@ def check_cache_flow_diagram(model, tokenizer, prompt, device):
     Uses one prefill and one verify step to show actual shapes.
     """
     print("\n[CHECK] cache flow diagram (shapes + flow)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     max_depth = max(len(c) for c in choices)
     print(f"  - choices: count={len(choices)} max_depth={max_depth} TOPK={TOPK}")
@@ -3398,7 +3632,10 @@ def check_medusa_single_pass(model, tokenizer, prompt, device):
     Requires patched conv chunk path for correctness.
     """
     print("\n[CHECK] medusa single-pass (no replay)")
-    choices = get_medusa_choices(getattr(model, "_medusa_choices_preset", "small"))
+    choices = get_medusa_choices(
+        getattr(model, "_medusa_choices_preset", "small"),
+        getattr(model, "_medusa_choices_custom_path", None),
+    )
     _validate_medusa_choices(choices, num_heads=model.medusa_num_heads, topk=TOPK)
     max_depth = max(len(c) for c in choices)
     print(f"  - choices: count={len(choices)} max_depth={max_depth} TOPK={TOPK}")
@@ -3703,12 +3940,13 @@ def check_medusa_head_info(medusa_head_path: str):
     print(f"  - per-head layer indices: { {h: sorted(list(v)) for h, v in per_head_layers.items()} }")
 
 
-def get_medusa_choices(preset: str) -> List[List[int]]:
+def get_medusa_choices(preset: str, custom_path: Optional[str] = None) -> List[List[int]]:
     """
     Preset Medusa choices (tree paths).
     small: depth1 only (X=3, L=2)
     medium: depth1 + depth2 (X=12, L=3)
     large: depth1 + depth2 + depth3 (X=39, L=4)
+    custom: load from a python/json file (e.g. plots/.../best_medusa_choices.py)
     """
     preset = (preset or "small").lower()
     if preset == "small":
@@ -3729,6 +3967,48 @@ def get_medusa_choices(preset: str) -> List[List[int]]:
                 for c in range(3):
                     choices.append([a, b, c])
         return choices
+    if preset == "custom":
+        path = custom_path or "plots/medusa_tree_calibration/best_medusa_choices.py"
+        if not os.path.exists(path):
+            raise ValueError(
+                f"Custom medusa choices file not found: {path}. "
+                "Run calibrate_medusa_choices.py first or pass --medusa_choices_custom_path."
+            )
+
+        if path.endswith(".json"):
+            with open(path, "r") as f:
+                payload = json.load(f)
+            if isinstance(payload, dict):
+                if "MEDUSA_CHOICES" in payload:
+                    choices = payload["MEDUSA_CHOICES"]
+                elif "choices" in payload:
+                    choices = payload["choices"]
+                else:
+                    raise ValueError(
+                        f"JSON custom choices file {path} must contain 'MEDUSA_CHOICES' or 'choices'."
+                    )
+            else:
+                choices = payload
+        else:
+            data = runpy.run_path(path)
+            if "MEDUSA_CHOICES" not in data:
+                raise ValueError(
+                    f"Python custom choices file {path} must define MEDUSA_CHOICES."
+                )
+            choices = data["MEDUSA_CHOICES"]
+
+        if not isinstance(choices, (list, tuple)):
+            raise ValueError(
+                f"Custom medusa choices in {path} must be a list/tuple, got {type(choices).__name__}."
+            )
+        out: List[List[int]] = []
+        for row in choices:
+            if not isinstance(row, (list, tuple)):
+                raise ValueError(
+                    f"Each custom medusa path in {path} must be list/tuple, got {type(row).__name__}."
+                )
+            out.append([int(x) for x in row])
+        return out
     raise ValueError(f"Unknown medusa_choices preset: {preset}")
 
 
@@ -3791,6 +4071,18 @@ def main():
         "--no_conv_patch_store_steps",
         action="store_true",
         help="Disable storing per-step conv cache states in the conv patch (can speed verify, may force replay when accept_len<L).",
+    )
+    parser.add_argument(
+        "--conv_patch_sync_timing",
+        action="store_true",
+        help="Synchronize CUDA around conv patch timing buckets (more accurate attribution, much slower).",
+    )
+    parser.add_argument(
+        "--conv_chunk_impl",
+        type=str,
+        default="baseline",
+        choices=["baseline", "layout_opt"],
+        help="Conv chunk implementation used by patch_lfm2_conv_chunk.",
     )
     parser.add_argument(
         "--no_conv_chunk_patch",
@@ -3856,8 +4148,14 @@ def main():
         "--medusa_choices_preset",
         type=str,
         default="small",
-        choices=["small", "medium", "large"],
-        help="Preset for medusa choices: small/medium/large",
+        choices=["small", "medium", "large", "custom"],
+        help="Preset for medusa choices: small/medium/large/custom",
+    )
+    parser.add_argument(
+        "--medusa_choices_custom_path",
+        type=str,
+        default="plots/medusa_tree_calibration/best_medusa_choices.py",
+        help="Path used when --medusa_choices_preset custom (python file with MEDUSA_CHOICES, or json).",
     )
     args = parser.parse_args()
 
@@ -3902,6 +4200,7 @@ def main():
         model.load_medusa_heads(args.medusa_head_path, strict=False)
         print(f"[medusa_head] heads={model.medusa_num_heads} layers={model.medusa_num_layers}")
     model._medusa_choices_preset = args.medusa_choices_preset
+    model._medusa_choices_custom_path = args.medusa_choices_custom_path
     model._gate_enable = bool(args.gate_enable)
     model._gate_top1 = float(args.gate_top1)
     model._gate_entropy = float(args.gate_entropy)
@@ -3909,6 +4208,8 @@ def main():
     model._gate_compare = bool(args.gate_compare)
     model._debug_diffs = bool(args.debug_diffs)
     model._conv_patch_store_steps = not bool(args.no_conv_patch_store_steps)
+    model._conv_patch_sync_timing = bool(args.conv_patch_sync_timing)
+    model._conv_chunk_impl = str(args.conv_chunk_impl)
 
     # Override prompt from UltraChat if requested
     if args.prompt_ultrachat:
