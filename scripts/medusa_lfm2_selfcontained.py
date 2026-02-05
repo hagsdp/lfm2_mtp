@@ -425,7 +425,13 @@ def _chunk_conv_equivalent_opt(cache, x_chunk, weight, bias=None):
     return y_bht.permute(0, 2, 1).contiguous(), cache_new
 
 
-def _chunk_conv_equivalent_bht(cache: torch.Tensor, bx_chunk_bht: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None):
+def _chunk_conv_equivalent_bht(
+    cache: torch.Tensor,
+    bx_chunk_bht: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    return_steps: bool = False,
+):
     """
     Layout-optimized chunk FIR path.
     Args:
@@ -435,6 +441,7 @@ def _chunk_conv_equivalent_bht(cache: torch.Tensor, bx_chunk_bht: torch.Tensor, 
     Returns:
       y_bht:         [B,H,T]
       cache_new:     [B,H,L]
+      cache_steps:   [B,T,H,L] (optional, when return_steps=True)
     """
     B, H, L = cache.shape
     T = bx_chunk_bht.shape[2]
@@ -445,6 +452,9 @@ def _chunk_conv_equivalent_bht(cache: torch.Tensor, bx_chunk_bht: torch.Tensor, 
     if bias is not None:
         y_bht = y_bht + bias.view(1, -1, 1)
     cache_new = window[:, :, -L:]
+    if return_steps:
+        cache_steps = windows_t.permute(0, 2, 1, 3).contiguous()  # [B,T,H,L]
+        return y_bht, cache_new, cache_steps
     return y_bht, cache_new
 
 def check_conv_chunk_equivalence(
@@ -824,6 +834,282 @@ def patch_lfm2_conv_chunk(model) -> None:
     steps_mode = "on" if bool(getattr(model, "_conv_patch_store_steps", True)) else "off"
     impl_mode = str(getattr(model, "_conv_chunk_impl", "baseline"))
     print(f"[patch_lfm2_conv_chunk] Patched LFM2 conv to chunk-equivalent FIR for seqlen>1 (store_steps={steps_mode}, impl={impl_mode}).")
+
+
+def patch_lfm2_conv_chunk_alt(model) -> None:
+    """
+    Alternative conv patch:
+      - uses BHT chunk path directly (no transpose in/out on chunk branch)
+      - can reuse unfolded windows to emit cache steps without re-cat/re-unfold
+    """
+    try:
+        from transformers.models.lfm2.modeling_lfm2 import apply_mask_to_padding_states
+    except Exception as exc:
+        print(f"[patch_lfm2_conv_chunk_alt] Could not import apply_mask_to_padding_states: {exc}")
+        return
+
+    def _patched_slow_forward(self, hidden_states=None, past_key_values=None, cache_position=None, attention_mask=None, **kwargs):
+        sync_timing = bool(getattr(self, "_conv_patch_sync_timing", False))
+        sync_device = hidden_states.device if torch.is_tensor(hidden_states) else None
+
+        def _maybe_sync():
+            if not sync_timing:
+                return
+            if sync_device is not None and str(sync_device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.synchronize(sync_device)
+
+        _maybe_sync()
+        t_total0 = time.perf_counter()
+        d = getattr(self, "_conv_patch_timing", None)
+        if not isinstance(d, dict):
+            d = {
+                "calls": 0,
+                "t_total": 0.0,
+                "t_apply_mask": 0.0,
+                "t_in_proj": 0.0,
+                "t_split_mul": 0.0,
+                "t_prepare_single": 0.0,
+                "t_prepare_chunk": 0.0,
+                "t_state_update": 0.0,
+                "t_to_cast": 0.0,
+                "t_single_token": 0.0,
+                "t_chunk_equiv": 0.0,
+                "t_cache_copy": 0.0,
+                "t_conv_out_pack": 0.0,
+                "t_store_steps": 0.0,
+                "t_prefill_conv": 0.0,
+                "t_post_proj": 0.0,
+            }
+            self._conv_patch_timing = d
+
+        x = hidden_states
+        seqlen = x.shape[1]
+        _maybe_sync()
+        t0 = time.perf_counter()
+        x = apply_mask_to_padding_states(x, attention_mask)
+        _maybe_sync()
+        d["t_apply_mask"] += float(time.perf_counter() - t0)
+        _maybe_sync()
+        t0 = time.perf_counter()
+        BCx = self.in_proj(x).transpose(-1, -2)
+        _maybe_sync()
+        d["t_in_proj"] += float(time.perf_counter() - t0)
+        _maybe_sync()
+        t0 = time.perf_counter()
+        B, C, x = BCx.chunk(3, dim=-2)
+        Bx = B * x  # [B,H,T]
+        _maybe_sync()
+        d["t_split_mul"] += float(time.perf_counter() - t0)
+
+        if past_key_values is not None and cache_position is not None and cache_position[0] > 0:
+            if seqlen == 1:
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state_cache = past_key_values.conv_cache[self.layer_idx]
+                cache_position_ = cache_position.clamp(0, self.L_cache - 1)
+                conv_state = conv_state_cache.roll(shifts=-1, dims=-1)
+                _maybe_sync()
+                d["t_state_update"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if Bx.device != conv_state.device or Bx.dtype != conv_state.dtype:
+                    Bx_w = Bx.to(device=conv_state.device, dtype=conv_state.dtype)
+                else:
+                    Bx_w = Bx
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state[:, :, cache_position_] = Bx_w
+                _maybe_sync()
+                d["t_prepare_single"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                w = self.conv.weight[:, 0, :]
+                _maybe_sync()
+                d["t_single_token"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if w.device != conv_state.device or w.dtype != conv_state.dtype:
+                    w = w.to(device=conv_state.device, dtype=conv_state.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_out = torch.sum(conv_state * w, dim=-1)
+                if self.bias:
+                    b = self.conv.bias
+                    _maybe_sync()
+                    t_to = time.perf_counter()
+                    if b.device != conv_out.device or b.dtype != conv_out.dtype:
+                        b = b.to(device=conv_out.device, dtype=conv_out.dtype)
+                    _maybe_sync()
+                    d["t_to_cast"] += float(time.perf_counter() - t_to)
+                    conv_out += b
+                conv_out = conv_out.unsqueeze(-1)
+                _maybe_sync()
+                d["t_single_token"] += float(time.perf_counter() - t1)
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if conv_out.device != C.device or conv_out.dtype != C.dtype:
+                    conv_out = conv_out.to(device=C.device, dtype=C.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state_cache.copy_(conv_state)
+                _maybe_sync()
+                d["t_cache_copy"] += float(time.perf_counter() - t1)
+            else:
+                _maybe_sync()
+                t1 = time.perf_counter()
+                conv_state = past_key_values.conv_cache[self.layer_idx]
+                store_steps = bool(getattr(self, "_conv_patch_store_steps", True))
+                if torch.is_tensor(conv_state) and conv_state.dim() == 4:
+                    # If a per-step conv cache slipped into conv_cache, take the last step.
+                    # Expected shape: [B,T,H,L] -> [B,H,L]
+                    conv_state = conv_state[:, -1]
+                _maybe_sync()
+                d["t_prepare_chunk"] += float(time.perf_counter() - t1)
+
+                _maybe_sync()
+                t_to = time.perf_counter()
+                bx_chunk_bht = Bx
+                if bx_chunk_bht.device != conv_state.device or bx_chunk_bht.dtype != conv_state.dtype:
+                    bx_chunk_bht = bx_chunk_bht.to(device=conv_state.device, dtype=conv_state.dtype)
+                weight = self.conv.weight
+                if weight.device != conv_state.device or weight.dtype != conv_state.dtype:
+                    weight = weight.to(device=conv_state.device, dtype=conv_state.dtype)
+                bias = self.conv.bias if self.bias else None
+                if bias is not None and (bias.device != conv_state.device or bias.dtype != conv_state.dtype):
+                    bias = bias.to(device=conv_state.device, dtype=conv_state.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+
+                _maybe_sync()
+                t1 = time.perf_counter()
+                if store_steps:
+                    y_bht, new_state, cache_steps = _chunk_conv_equivalent_bht(
+                        conv_state,
+                        bx_chunk_bht,
+                        weight,
+                        bias,
+                        return_steps=True,
+                    )
+                else:
+                    y_bht, new_state = _chunk_conv_equivalent_bht(
+                        conv_state,
+                        bx_chunk_bht,
+                        weight,
+                        bias,
+                        return_steps=False,
+                    )
+                    cache_steps = None
+                _maybe_sync()
+                d["t_chunk_equiv"] += float(time.perf_counter() - t1)
+
+                _maybe_sync()
+                t1 = time.perf_counter()
+                past_key_values.conv_cache[self.layer_idx].copy_(new_state)
+                _maybe_sync()
+                d["t_cache_copy"] += float(time.perf_counter() - t1)
+
+                conv_out = y_bht  # [B,H,T], no packing needed
+                _maybe_sync()
+                t_to = time.perf_counter()
+                if conv_out.device != C.device or conv_out.dtype != C.dtype:
+                    conv_out = conv_out.to(device=C.device, dtype=C.dtype)
+                _maybe_sync()
+                d["t_to_cast"] += float(time.perf_counter() - t_to)
+
+                if store_steps and cache_steps is not None:
+                    try:
+                        _maybe_sync()
+                        t2 = time.perf_counter()
+                        if not hasattr(past_key_values, "_conv_cache_steps") or past_key_values._conv_cache_steps is None:
+                            past_key_values._conv_cache_steps = [None] * int(self._lfm2_num_layers)
+                        past_key_values._conv_cache_steps[self.layer_idx] = cache_steps
+                        past_key_values._conv_cache_steps_len = int(seqlen)
+                        _maybe_sync()
+                        d["t_store_steps"] += float(time.perf_counter() - t2)
+                    except Exception:
+                        pass
+        else:
+            if past_key_values is not None:
+                if Bx.shape[-1] >= self.L_cache:
+                    conv_state = Bx[..., -self.L_cache :].contiguous()
+                else:
+                    conv_state = nn.functional.pad(Bx, (self.L_cache - Bx.shape[-1], 0))
+                _maybe_sync()
+                t1 = time.perf_counter()
+                past_key_values.conv_cache[self.layer_idx].copy_(conv_state)
+                _maybe_sync()
+                d["t_cache_copy"] += float(time.perf_counter() - t1)
+            _maybe_sync()
+            t1 = time.perf_counter()
+            conv_out = self.conv(Bx)[..., :seqlen]
+            _maybe_sync()
+            d["t_prefill_conv"] += float(time.perf_counter() - t1)
+
+        _maybe_sync()
+        t1 = time.perf_counter()
+        y = C * conv_out
+        y = y.transpose(-1, -2).contiguous()
+        y = self.out_proj(y)
+        _maybe_sync()
+        d["t_post_proj"] += float(time.perf_counter() - t1)
+        d["calls"] += 1
+        _maybe_sync()
+        d["t_total"] += float(time.perf_counter() - t_total0)
+        return y
+
+    layers = list(getattr(model.model, "layers", []))
+    for layer_idx, layer in enumerate(layers):
+        if hasattr(layer, "conv"):
+            conv = layer.conv
+            conv.layer_idx = layer_idx
+            conv._lfm2_num_layers = len(layers)
+            conv._conv_patch_timing = {
+                "calls": 0,
+                "t_total": 0.0,
+                "t_apply_mask": 0.0,
+                "t_in_proj": 0.0,
+                "t_split_mul": 0.0,
+                "t_prepare_single": 0.0,
+                "t_prepare_chunk": 0.0,
+                "t_state_update": 0.0,
+                "t_to_cast": 0.0,
+                "t_single_token": 0.0,
+                "t_chunk_equiv": 0.0,
+                "t_cache_copy": 0.0,
+                "t_conv_out_pack": 0.0,
+                "t_store_steps": 0.0,
+                "t_prefill_conv": 0.0,
+                "t_post_proj": 0.0,
+            }
+            conv._conv_patch_store_steps = bool(getattr(model, "_conv_patch_store_steps", True))
+            conv._conv_patch_sync_timing = bool(getattr(model, "_conv_patch_sync_timing", False))
+            conv._conv_chunk_impl = "bht_steps"
+            conv.slow_forward = _patched_slow_forward.__get__(conv, conv.__class__)
+            conv.forward = conv.slow_forward
+
+    steps_mode = "on" if bool(getattr(model, "_conv_patch_store_steps", True)) else "off"
+    print(
+        "[patch_lfm2_conv_chunk_alt] Patched LFM2 conv with BHT+steps chunk path "
+        f"for seqlen>1 (store_steps={steps_mode})."
+    )
+
+
+def apply_lfm2_conv_chunk_patch(model) -> None:
+    """Apply selected conv patch variant."""
+    variant = str(getattr(model, "_conv_chunk_patch_variant", "alt")).strip().lower()
+    if variant in {"current", "baseline"}:
+        patch_lfm2_conv_chunk(model)
+        return
+    if variant in {"alt", "improved"}:
+        patch_lfm2_conv_chunk_alt(model)
+        return
+    raise ValueError(f"Unsupported --conv_chunk_patch_variant={variant!r}. Use one of: current, alt.")
 
 
 def generate_candidates(
@@ -4085,6 +4371,13 @@ def main():
         help="Conv chunk implementation used by patch_lfm2_conv_chunk.",
     )
     parser.add_argument(
+        "--conv_chunk_patch_variant",
+        type=str,
+        default="alt",
+        choices=["current", "alt"],
+        help="Conv patch function variant: current (existing) or alt (BHT+steps optimization).",
+    )
+    parser.add_argument(
         "--no_conv_chunk_patch",
         action="store_true",
         help="Disable conv chunk patch (debug only).",
@@ -4210,6 +4503,7 @@ def main():
     model._conv_patch_store_steps = not bool(args.no_conv_patch_store_steps)
     model._conv_patch_sync_timing = bool(args.conv_patch_sync_timing)
     model._conv_chunk_impl = str(args.conv_chunk_impl)
+    model._conv_chunk_patch_variant = str(args.conv_chunk_patch_variant)
 
     # Override prompt from UltraChat if requested
     if args.prompt_ultrachat:
@@ -4256,7 +4550,7 @@ def main():
 
     # Default to conv chunk patch unless explicitly disabled
     if not args.no_conv_chunk_patch:
-        patch_lfm2_conv_chunk(model)
+        apply_lfm2_conv_chunk_patch(model)
 
     if args.check == "forward":
         check_forward(model, tokenizer, args.prompt)
@@ -4293,10 +4587,10 @@ def main():
     elif args.check == "single_pass":
         check_single_pass_equivalence(model, tokenizer, args.prompt, device=device)
     elif args.check == "single_pass_patched":
-        patch_lfm2_conv_chunk(model)
+        apply_lfm2_conv_chunk_patch(model)
         check_single_pass_equivalence(model, tokenizer, args.prompt, device=device)
     elif args.check == "medusa_single_pass":
-        patch_lfm2_conv_chunk(model)
+        apply_lfm2_conv_chunk_patch(model)
         check_medusa_single_pass(model, tokenizer, args.prompt, device=device)
     elif args.check == "layer_diffs":
         check_layer_type_logit_diffs(model, tokenizer, args.prompt, device=device)
