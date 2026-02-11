@@ -41,7 +41,8 @@ python3 scripts/bench_verify_compare_multi.py \
   --compare_conv_chunk_patch_variants \
   --start_idx 40 --num_prompts 20 \
   --store_text --print_text_mode mismatch \
-  --json_out /tmp/medusa_multi_compare_patch_variants.json
+  --outdir out/bench_runs \
+  --json_out medusa_multi_compare_patch_variants.json
 """
 
 from __future__ import annotations
@@ -182,6 +183,18 @@ def _parse_choice_lengths(raw: str, max_len: int) -> list[int]:
     return vals
 
 
+def _resolve_output_path(path_value: str | None, outdir: str | None, default_filename: str | None = None) -> Path | None:
+    if path_value is None and default_filename is None:
+        return None
+
+    p = Path(path_value) if path_value else Path(default_filename)
+    if outdir and not p.is_absolute():
+        p = Path(outdir) / p
+
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def _print_summary(rows: list[dict], label: str | None = None) -> None:
     ok = [r for r in rows if r["rc"] == 0]
     hdr = "[summary]" if not label else f"[summary] {label}"
@@ -259,6 +272,11 @@ def main() -> None:
     p.add_argument("--gate_top1", type=float, default=0.0)
     p.add_argument("--gate_entropy", type=float, default=1e9)
     p.add_argument("--gate_skip_medusa", action="store_true")
+    p.add_argument(
+        "--outdir",
+        default=None,
+        help="Optional output directory. Relative --json_out/--csv_out paths are resolved under this folder.",
+    )
     p.add_argument("--csv_out", default=None)
     p.add_argument("--json_out", default=None)
     p.add_argument("--store_text", action="store_true", help="Store baseline/medusa generated text in output rows.")
@@ -483,17 +501,21 @@ def main() -> None:
                 )
     _print_summary(rows)
 
-    if args.csv_out:
+    csv_out_path = _resolve_output_path(args.csv_out, args.outdir)
+    json_default_name = "bench_verify_compare_multi.json" if args.outdir else None
+    json_out_path = _resolve_output_path(args.json_out, args.outdir, default_filename=json_default_name)
+
+    if csv_out_path is not None:
         keys = list(rows[0].keys()) if rows else []
-        with open(args.csv_out, "w", newline="") as f:
+        with open(csv_out_path, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=keys)
             w.writeheader()
             w.writerows(rows)
-        print(f"  wrote csv: {args.csv_out}")
-    if args.json_out:
-        with open(args.json_out, "w") as f:
+        print(f"  wrote csv: {csv_out_path}")
+    if json_out_path is not None:
+        with open(json_out_path, "w") as f:
             json.dump(rows, f, indent=2)
-        print(f"  wrote json: {args.json_out}")
+        print(f"  wrote json: {json_out_path}")
 
 
 if __name__ == "__main__":

@@ -60,8 +60,8 @@ def main():
     args = parser.parse_args()
 
     # Define medusa choices (lite preset)
-    MEDUSA_CHOICES_LITE = [[0], [1], [2], [0, 0], [0, 1], [0, 0, 0], [0, 0, 1]]
-
+    # MEDUSA_CHOICES_LITE = [[0], [1], [2], [0, 0], [0, 1], [0, 0, 0], [0, 0, 1]]
+    MEDUSA_CHOICES_LITE = [[0]]
 
     print(f"Loading model from {args.model_path}...")
     model = MedusaLfm2Model.from_pretrained(

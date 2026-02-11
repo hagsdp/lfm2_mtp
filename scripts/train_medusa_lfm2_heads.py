@@ -54,7 +54,7 @@ from medusa.model.medusa_model_new import MedusaLfm2Model
 # ============================================================================
 # Dataset configuration
 DATASET_NAME = "HuggingFaceH4/ultrachat_200k"
-DATASET_TRAIN_SIZE = 100000 # was 18000
+DATASET_TRAIN_SIZE = 200000 # was 18000
 DATASET_VAL_SIZE = 256
 EVAL_PROMPT_SIZE = 32
 EVAL_PROMPT_SEED = 42
@@ -512,6 +512,13 @@ class MLflowLoggingCallback(TrainerCallback):
         if self.training_args.mlflow_tracking_uri:
             mlflow.set_tracking_uri(self.training_args.mlflow_tracking_uri)
         mlflow.set_experiment(self.training_args.mlflow_experiment)
+        # Guard against an already-active run (e.g., reused process or previous crash).
+        try:
+            active = mlflow.active_run()
+            if active is not None:
+                mlflow.end_run()
+        except Exception:
+            pass
         mlflow.start_run(run_name=self.training_args.mlflow_run_name)
         self._active = True
 
